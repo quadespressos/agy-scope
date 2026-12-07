@@ -1441,7 +1441,7 @@
         <div class="value-hero" id="valueHero" hidden>
           <div class="value-hero-main">
             <div class="value-hero-kicker-row">
-              <span class="value-hero-kicker">Your Extra Usage</span>
+              <span class="value-hero-kicker" title="API-equivalent cost reduction from KV prompt-cache reuse compared to uncached input">KV Cache Efficiency (API-equiv)</span>
               <div class="scope-pills" role="group" aria-label="Usage savings timeframe">
                 <button type="button" class="scope-pill" data-scope="all_time" aria-pressed="true">All Time</button>
                 <button type="button" class="scope-pill" data-scope="last_24h" aria-pressed="false">24h</button>
@@ -2371,13 +2371,13 @@
         const extraPct = Math.max(0, (qReachHero - 1) * 100);
         const extraPctStr = extraPct >= 100 ? extraPct.toFixed(0) : extraPct.toFixed(1);
         document.getElementById('valueHeroHeadline').textContent = qReachHero >= 1.05
-          ? `${qReachHero.toFixed(2)}x More Usage · Saved ${fmtUsd(savedHero)}`
+          ? `${qReachHero.toFixed(2)}x Cache Efficiency · Saved ${fmtUsd(savedHero)}`
           : `Saved ${fmtUsd(savedHero)} so far`;
         document.getElementById('valueHeroSub').textContent = qReachHero >= 1.05
-          ? `Smart memory reuse is stretching your plan +${extraPctStr}% further${scopeNote}${blockTxt}.`
-          : `Memory reuse is warming up — reply within ~5 min to keep 95% off${scopeNote}${blockTxt}.`;
+          ? `KV prompt-cache reuse is delivering ${qReachHero.toFixed(2)}x API-equivalent reach vs uncached${scopeNote}${blockTxt}.`
+          : `KV prompt cache is warming up — reply within ~5 min to keep cache warm${scopeNote}${blockTxt}.`;
         const badgeEl = document.getElementById('valueHeroBadge');
-        badgeEl.textContent = qReachHero >= 1.05 ? `+${extraPctStr}% extra` : 'Warming up';
+        badgeEl.textContent = qReachHero >= 1.05 ? `${qReachHero.toFixed(1)}x vs uncached` : 'Warming up';
         valueHero.hidden = false;
       }
       const healthStrip = document.getElementById('healthSummaryStrip');
