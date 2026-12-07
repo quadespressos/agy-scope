@@ -1,0 +1,106 @@
+{
+  "agy-scope": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_runner.py SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_runner.py PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_runner.py PostInvocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|enter_plan_mode|exit_plan_mode|read_file|view_file|invoke_subagent|swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_runner.py PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "manage_subagents",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_runner.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "swarm",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_runner.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_runner.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_runner.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_runner.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "enter_plan_mode|exit_plan_mode",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hook_runner.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/hook_runner.py Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

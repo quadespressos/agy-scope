@@ -1,0 +1,352 @@
+"""Worker health and model-reliability helpers for AGY Scope.
+
+- stalled_workers: workers whose transcript has gone quiet (stream idle timeout is 10 min).
+- trivial_workers: workers that finished in under a minute with no edits (over-delegation).
+- idle_budget: share of the parent's active time spent blocked on workers.
+- model error rates: per-model 503 rate computed from local transcripts, cached on disk,
+  used to recommend a model in capacity warnings.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import latency_breakdown as lb
+
+STALL_S = 120.0
+STALL_MAX_S = 3600.0
+TRIVIAL_MAX_S = 60.0
+IDLE_BUDGET_PCT = 70.0
+IDLE_BUDGET_MIN_S = 300.0
+ACTIVE_GAP_CAP_S = 900.0
+RATES_TTL_S = 24 * 3600.0
+RATES_MIN_STEPS = 100
+_EDIT_NAMES = {"edit_file", "write_file", "write_to_file", "replace_file_content", "multi_replace_file_content"}
+_REPORT_TOOLS = {"send_message", "post_message", "swarm_wait"}
+_SWARM_TOOLS = {"post_message", "swarm_wait", "read_board", "swarm"}
+
+
+def _worker_transcript(brain: Path, wid: str) -> Path:
+    return brain / wid / ".system_generated" / "logs" / "transcript.jsonl"
+
+
+def _tool_calls(node: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = node.get("tool_calls")
+    if raw is None:
+        raw = node.get("toolCalls")
+    if not isinstance(raw, list):
+        return []
+    return [tc for tc in raw if isinstance(tc, dict)]
+
+
+def _created_at(node: dict[str, Any]) -> Any:
+    val = node.get("created_at")
+    return val if val is not None else node.get("createdAt")
+
+
+def _tool_names(node: dict[str, Any]) -> list[str]:
+    return [str(tc.get("name")) for tc in _tool_calls(node) if tc.get("name")]
+
+
+def _is_swarm_worker(nodes: list[dict[str, Any]]) -> bool:
+    for n in nodes:
+        if any(name in _SWARM_TOOLS for name in _tool_names(n)):
+            return True
+        content = str(n.get("content") or "")
+        if "<swarm_worker>" in content or "[swarm]" in content:
+            return True
+    return False
+
+
+def preload_worker_nodes(
+    brain: Path, worker_ids: list[str], *, max_lines: int = 2000
+) -> dict[str, list[dict[str, Any]]]:
+    """Load each worker transcript at most once into a dict keyed by worker id."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for wid in worker_ids:
+        if wid not in out:
+            out[wid] = lb.load_nodes(_worker_transcript(brain, wid), max_lines=max_lines)
+    return out
+
+
+def worker_finished(nodes: list[dict[str, Any]]) -> bool:
+    """True when the worker's last planner step has no tool calls (final answer) or it already
+    sent its report (send_message/post_message/swarm_wait) and nothing but a result/ack followed."""
+    last_planner = None
+    for n in reversed(nodes):
+        if n.get("type") == "PLANNER_RESPONSE":
+            last_planner = n
+            break
+    if last_planner is None:
+        return False
+    names = _tool_names(last_planner)
+    return not names or any(name in _REPORT_TOOLS for name in names)
+
+
+def _delivered_report(nodes: list[dict[str, Any]]) -> bool:
+    return any(
+        name in _REPORT_TOOLS
+        for n in nodes
+        if n.get("type") == "PLANNER_RESPONSE"
+        for name in _tool_names(n)
+    )
+
+
+def stalled_workers(
+    brain: Path,
+    worker_ids: list[str],
+    *,
+    now: float | None = None,
+    reported: set[str] | None = None,
+    worker_nodes: dict[str, list[dict[str, Any]]] | None = None,
+) -> str | None:
+    now = time.time() if now is None else now
+    stalled: list[tuple[str, float, bool]] = []
+    for wid in worker_ids:
+        if reported and wid in reported:
+            continue
+        p = _worker_transcript(brain, wid)
+        try:
+            age = now - p.stat().st_mtime
+        except OSError:
+            continue
+        if STALL_S <= age <= STALL_MAX_S:
+            nodes = (
+                worker_nodes[wid]
+                if worker_nodes is not None and wid in worker_nodes
+                else lb.load_nodes(p, max_lines=2000)
+            )
+            if worker_finished(nodes):
+                continue  # completed and reported; quiet is expected
+            stalled.append((wid, age, _is_swarm_worker(nodes)))
+    if not stalled:
+        return None
+    wid, age, is_swarm = max(stalled, key=lambda x: x[1])
+    check_hint = (
+        "check it with swarm/read_board or message it before waiting longer."
+        if is_swarm
+        else "check it with manage_subagents or message it before waiting longer."
+    )
+    return (
+        f"Stalled worker: {len(stalled)} worker transcript(s) quiet for over {int(STALL_S // 60)} min "
+        f"(longest {wid[:8]}, {int(age // 60)}m{int(age % 60)}s). The stream timeout is 10 min; "
+        f"{check_hint}"
+    )
+
+
+TRIVIAL_MAX_TOOL_CALLS = 2
+
+
+def trivial_workers(
+    brain: Path,
+    worker_ids: list[str],
+    *,
+    reported: set[str] | None = None,
+    worker_nodes: dict[str, list[dict[str, Any]]] | None = None,
+) -> str | None:
+    """Fast no-edit workers. Read-only research that delivered a real report (more than
+    TRIVIAL_MAX_TOOL_CALLS tool calls) is legitimate and not counted."""
+    trivial: list[str] = []
+    for wid in worker_ids:
+        nodes = (
+            worker_nodes[wid]
+            if worker_nodes is not None and wid in worker_nodes
+            else lb.load_nodes(_worker_transcript(brain, wid), max_lines=2000)
+        )
+        if len(nodes) < 3:
+            continue
+        t0 = lb._parse_ts(_created_at(nodes[0]))
+        t1 = lb._parse_ts(_created_at(nodes[-1]))
+        if t0 is None or t1 is None or t1 - t0 > TRIVIAL_MAX_S:
+            continue
+        edits = sum(1 for n in nodes for tc in _tool_calls(n) if tc.get("name") in _EDIT_NAMES)
+        if edits:
+            continue
+        calls = sum(len(_tool_names(n)) for n in nodes)
+        legit_research = _delivered_report(nodes) or bool(reported and wid in reported)
+        if legit_research and calls > TRIVIAL_MAX_TOOL_CALLS:
+            continue
+        trivial.append(wid[:8])
+    if len(trivial) < 2:
+        return None
+    return (
+        f"Trivial workers: {len(trivial)} workers ({', '.join(trivial[:4])}) finished in under "
+        f"{int(TRIVIAL_MAX_S)}s with no edits. Startup cost likely exceeded the work; do small lookups inline."
+    )
+
+
+THRASH_MIN_EDITS = 12
+THRASH_MIN_CALLS = 25
+
+
+def loop_thrash_workers(
+    brain: Path,
+    worker_ids: list[str],
+    *,
+    reported: set[str] | None = None,
+    worker_nodes: dict[str, list[dict[str, Any]]] | None = None,
+) -> str | None:
+    """Detect active workers with high edit/tool churn that haven't finished or reported yet."""
+    thrashing: list[tuple[str, int, int]] = []
+    for wid in worker_ids:
+        if reported and wid in reported:
+            continue
+        nodes = (
+            worker_nodes[wid]
+            if worker_nodes is not None and wid in worker_nodes
+            else lb.load_nodes(_worker_transcript(brain, wid), max_lines=2000)
+        )
+        if not nodes or worker_finished(nodes):
+            continue
+        edits = 0
+        calls = 0
+        for n in nodes:
+            for tc in _tool_calls(n):
+                calls += 1
+                if tc.get("name") in _EDIT_NAMES:
+                    edits += 1
+        if edits >= THRASH_MIN_EDITS and calls >= THRASH_MIN_CALLS:
+            thrashing.append((wid[:8], edits, calls))
+    if not thrashing:
+        return None
+    sample = ", ".join(f"{w} ({e} edits/{c} calls)" for w, e, c in thrashing[:3])
+    return (
+        f"Loop thrash: {len(thrashing)} worker(s) ({sample}) have high edit churn without finishing. "
+        f"Check if they are stuck in a noisy inner loop and consider reverting or resetting."
+    )
+
+
+def idle_budget(events: dict[str, Any]) -> str | None:
+    """events from fanout_detectors.extract_events; idle = launch -> next worker message."""
+    launches = events["launch_nodes"]
+    msgs = sorted(ts for ts, _ in events["worker_msgs"])
+    if not launches or not msgs:
+        return None
+    idle = 0.0
+    for ln in launches:
+        nxt = next((m for m in msgs if m >= ln["ts"]), None)
+        if nxt is not None:
+            idle += min(nxt - ln["ts"], ACTIVE_GAP_CAP_S)
+    all_ts = sorted([ln["ts"] for ln in launches] + msgs)
+    active = sum(min(b - a, ACTIVE_GAP_CAP_S) for a, b in zip(all_ts, all_ts[1:]))
+    if active <= 0 or idle < IDLE_BUDGET_MIN_S:
+        return None
+    pct = 100.0 * min(idle, active) / active
+    if pct < IDLE_BUDGET_PCT:
+        return None
+    return (
+        f"Idle budget: the parent spent about {int(pct)}% of its active time ({int(idle // 60)} min) blocked on "
+        f"workers. Overlap other work while they run, or split into smaller parallel pieces."
+    )
+
+
+# ---- per-model reliability -------------------------------------------------
+
+
+def compute_model_error_rates(brain: Path, *, max_bytes: int = 12 * 1024 * 1024) -> dict[str, dict[str, Any]]:
+    steps: dict[str, int] = {}
+    errors: dict[str, int] = {}
+    for tp in brain.glob("*/.system_generated/logs/transcript.jsonl"):
+        try:
+            if tp.stat().st_size > max_bytes:
+                continue
+        except OSError:
+            continue
+        for node in lb.load_nodes(tp):
+            if node.get("type") == "PLANNER_RESPONSE" and node.get("model"):
+                steps[node["model"]] = steps.get(node["model"], 0) + 1
+            else:
+                perr = lb.parse_error(node)
+                if perr and perr["capacity"]:
+                    errors[perr["model"]] = errors.get(perr["model"], 0) + 1
+    out: dict[str, dict[str, Any]] = {}
+    for model, n in steps.items():
+        e = errors.get(model, 0)
+        out[model] = {"steps": n, "errors": e, "per100": round(100.0 * e / n, 2) if n else 0.0}
+    return out
+
+
+def rates_cache_path(home: Path) -> Path:
+    return home / "agy_scope_model_error_rates.json"
+
+
+def load_rates(home: Path, *, now: float | None = None) -> tuple[dict[str, dict[str, Any]], bool]:
+    """Return (rates, stale). stale=True when missing or older than TTL."""
+    now = time.time() if now is None else now
+    p = rates_cache_path(home)
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        rates = data.get("rates") or {}
+        stale = now - float(data.get("computed_at", 0)) > RATES_TTL_S
+        return (rates if isinstance(rates, dict) else {}), stale
+    except (OSError, ValueError):
+        return {}, True
+
+
+def save_rates(home: Path, rates: dict[str, dict[str, Any]]) -> None:
+    p = rates_cache_path(home)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(p.parent),
+            prefix=f".{p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(json.dumps({"computed_at": time.time(), "rates": rates}, indent=2))
+        os.replace(tmp_path, p)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def recommend_model(rates: dict[str, dict[str, Any]], *, avoid: str = "") -> str | None:
+    """Best (lowest per100) model with enough samples, excluding the failing one."""
+    cands = [
+        (r["per100"], -r["steps"], m)
+        for m, r in rates.items()
+        if r.get("steps", 0) >= RATES_MIN_STEPS and m != avoid and not m.startswith("claude-opus")
+    ]
+    if not cands:
+        return None
+    cands.sort()
+    per100, _, model = cands[0]
+    return f"{model} ({per100} errors per 100 steps)"
+
+
+def _antigravity_home() -> Path | None:
+    import transcript_metrics as tm
+
+    for h in tm.candidate_antigravity_homes():
+        if (h / "brain").is_dir():
+            return h
+    return None
+
+
+def refresh_rates() -> dict[str, dict[str, Any]]:
+    home = _antigravity_home()
+    if home is None:
+        return {}
+    rates = compute_model_error_rates(home / "brain")
+    save_rates(home, rates)
+    return rates
+
+
+if __name__ == "__main__":
+    import sys
+
+    if "--refresh" in sys.argv:
+        print(json.dumps(refresh_rates(), indent=2))

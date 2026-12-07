@@ -1,0 +1,232 @@
+"""Subagent / swarm fan-out detectors over a parent transcript.jsonl.
+
+Stdlib only. Heuristic: warnings, never kills.
+- serial_fanout: independent workers launched one per planner step with the parent idle between.
+- straggler: one worker far slower than its siblings (finished or still outstanding).
+- capacity_under_fanout: repeated HTTP 503 capacity errors shortly after launching workers.
+- churn: repeated swarm add/kill actions in a short window.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import statistics
+import time
+from typing import Any
+
+import latency_breakdown as lb
+
+SERIAL_IDLE_S = 60.0
+SERIAL_MIN_LAUNCHES = 2
+STRAGGLER_RATIO = 3.0
+STRAGGLER_MIN_EXTRA_S = 300.0
+STRAGGLER_MIN_WORKERS = 3
+BATCH_WINDOW_S = 120.0
+CAPACITY_AFTER_LAUNCH_S = 900.0
+CAPACITY_MIN_ERRORS = 3
+CHURN_WINDOW_S = 1800.0
+CHURN_MIN_KILLS = 2
+CHURN_MIN_TOTAL = 4
+
+_SENDER_RE = re.compile(r"\[Message\][^\n]*?sender=([0-9a-f\-]{36})")
+
+
+def _unquote(val: Any) -> str:
+    """Tool args in the transcript are JSON-encoded strings; decode one layer when possible."""
+    if isinstance(val, str):
+        try:
+            dec = json.loads(val)
+            return dec if isinstance(dec, str) else val
+        except ValueError:
+            return val
+    return str(val)
+
+
+def _tool_calls(node: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = node.get("tool_calls")
+    if raw is None:
+        raw = node.get("toolCalls")
+    if not isinstance(raw, list):
+        return []
+    return [tc for tc in raw if isinstance(tc, dict)]
+
+
+def _tool_args(tc: dict[str, Any]) -> dict[str, Any]:
+    raw = tc.get("args")
+    if raw is None:
+        raw = tc.get("arguments")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _created_at(node: dict[str, Any]) -> Any:
+    val = node.get("created_at")
+    return val if val is not None else node.get("createdAt")
+
+
+def _launches_in(node: dict[str, Any]) -> tuple[int, int, int]:
+    """Return (launches, swarm_adds, swarm_kills) for a planner node."""
+    launches = adds = kills = 0
+    for tc in _tool_calls(node):
+        name = tc.get("name")
+        if name == "invoke_subagent":
+            launches += 1
+        elif name == "swarm":
+            action = _unquote(_tool_args(tc).get("action"))
+            if action == "add":
+                launches += 1
+                adds += 1
+            elif action == "kill":
+                kills += 1
+    return launches, adds, kills
+
+
+def extract_events(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    launch_nodes: list[dict[str, Any]] = []
+    churn_events: list[tuple[float, str]] = []
+    worker_msgs: list[tuple[float, str]] = []
+    for node in nodes:
+        ts = lb._parse_ts(_created_at(node))
+        if ts is None:
+            continue
+        ntype = node.get("type")
+        if ntype == "PLANNER_RESPONSE":
+            n, adds, kills = _launches_in(node)
+            if n:
+                step = node.get("step_index")
+                if step is None:
+                    step = node.get("stepIndex")
+                launch_nodes.append({"ts": ts, "step": step, "count": n})
+            for _ in range(adds):
+                churn_events.append((ts, "add"))
+            for _ in range(kills):
+                churn_events.append((ts, "kill"))
+        elif ntype in ("SYSTEM_MESSAGE", "USER_INPUT", "USER_EXPLICIT"):
+            m = _SENDER_RE.search(str(node.get("content") or ""))
+            if m:
+                worker_msgs.append((ts, m.group(1)))
+    return {"launch_nodes": launch_nodes, "churn": churn_events, "worker_msgs": worker_msgs}
+
+
+def serial_fanout(events: dict[str, Any]) -> str | None:
+    launches = events["launch_nodes"]
+    run: list[dict[str, Any]] = []
+    best: list[dict[str, Any]] = []
+    for i, cur in enumerate(launches):
+        if cur["count"] != 1:
+            run = []
+            continue
+        if run and cur["ts"] - run[-1]["ts"] < SERIAL_IDLE_S:
+            run = [cur]
+            continue
+        run.append(cur)
+        if len(run) > len(best):
+            best = list(run)
+    if len(best) < SERIAL_MIN_LAUNCHES:
+        return None
+    span = int(best[-1]["ts"] - best[0]["ts"])
+    return (
+        f"Fan-out: {len(best)} workers were launched one per planner step (steps "
+        f"{', '.join(str(b['step']) for b in best[:5])}) with the parent idle between them over "
+        f"{span}s. Launch independent workers together in one step to run them in parallel."
+    )
+
+
+def straggler(events: dict[str, Any], *, now: float | None = None) -> str | None:
+    now = time.time() if now is None else now
+    launches = events["launch_nodes"]
+    msgs = events["worker_msgs"]
+    if not launches:
+        return None
+    # Use the latest batch of launches.
+    batch: list[dict[str, Any]] = [launches[-1]]
+    for ln in reversed(launches[:-1]):
+        if batch[0]["ts"] - ln["ts"] <= BATCH_WINDOW_S:
+            batch.insert(0, ln)
+        else:
+            break
+    start = batch[0]["ts"]
+    expected = sum(b["count"] for b in batch)
+    first_msg: dict[str, float] = {}
+    for ts, sender in msgs:
+        if ts >= start and sender not in first_msg:
+            first_msg[sender] = ts
+    durations = sorted(ts - start for ts in first_msg.values())
+    if len(durations) < STRAGGLER_MIN_WORKERS - 1 or expected < STRAGGLER_MIN_WORKERS:
+        return None
+    med = statistics.median(durations)
+    outstanding = expected - len(durations)
+    waiting = now - start
+    if outstanding > 0 and waiting > STRAGGLER_RATIO * max(med, 1.0) and waiting - med >= STRAGGLER_MIN_EXTRA_S:
+        return (
+            f"Straggler: {outstanding} of {expected} workers have not reported after {int(waiting // 60)} min, "
+            f"while the others finished in a median {int(med // 60)} min. The parent is blocked on the slowest "
+            f"worker; check it, set a timeout, or proceed without it."
+        )
+    if outstanding == 0 and durations[-1] > STRAGGLER_RATIO * max(med, 1.0) and durations[-1] - med >= STRAGGLER_MIN_EXTRA_S:
+        return (
+            f"Straggler: the slowest worker took {int(durations[-1] // 60)} min vs a median {int(med // 60)} min "
+            f"across {len(durations)} workers. Give long tasks a smaller scope or a timeout."
+        )
+    return None
+
+
+def capacity_under_fanout(
+    nodes: list[dict[str, Any]], events: dict[str, Any], *, now: float | None = None
+) -> str | None:
+    now = time.time() if now is None else now
+    launches = events["launch_nodes"]
+    if not launches:
+        return None
+    last_launch = launches[-1]["ts"]
+    if now - last_launch > CAPACITY_AFTER_LAUNCH_S:
+        return None
+    errs = 0
+    models: dict[str, int] = {}
+    for node in nodes:
+        perr = lb.parse_error(node)
+        if not perr or not perr["capacity"]:
+            continue
+        ts = lb._parse_ts(_created_at(node))
+        if ts is not None and ts >= last_launch - 60:
+            errs += 1
+            models[perr["model"]] = models.get(perr["model"], 0) + 1
+    if errs < CAPACITY_MIN_ERRORS:
+        return None
+    worst = max(models, key=lambda m: models[m])
+    return (
+        f"Capacity fan-out: {errs} HTTP 503 capacity errors since workers were launched ({worst} worst). "
+        f"Each retry stalls about 60s per worker. Reduce the number of parallel workers or move them to a "
+        f"model that is not failing."
+    )
+
+
+def churn(events: dict[str, Any], *, now: float | None = None) -> str | None:
+    now = time.time() if now is None else now
+    recent = [(ts, kind) for ts, kind in events["churn"] if now - ts <= CHURN_WINDOW_S]
+    kills = sum(1 for _, k in recent if k == "kill")
+    if kills >= CHURN_MIN_KILLS and len(recent) >= CHURN_MIN_TOTAL:
+        return (
+            f"Churn: {len(recent)} swarm add/kill actions ({kills} kills) in the last "
+            f"{int(CHURN_WINDOW_S // 60)} min. Killed workers can auto-resume after a restart; "
+            f"settle the plan before adding more workers."
+        )
+    return None
+
+
+def fanout_alerts(
+    nodes: list[dict[str, Any]], *, now: float | None = None, events: dict[str, Any] | None = None
+) -> list[str]:
+    events = events if events is not None else extract_events(nodes)
+    out = [
+        serial_fanout(events),
+        straggler(events, now=now),
+        capacity_under_fanout(nodes, events, now=now),
+        churn(events, now=now),
+    ]
+    return [a for a in out if a]
