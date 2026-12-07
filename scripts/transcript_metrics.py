@@ -135,10 +135,24 @@ def thresholds_for_ceiling(compaction_ceiling: int) -> Thresholds:
     bloat = max(_BLOAT_FLOOR_TOKENS, int(compaction_ceiling * _BLOAT_CEILING_FACTOR))
     if compaction_ceiling == 200_000:
         return Thresholds(DEFAULT_WARN_TOKENS, DEFAULT_EOF_CHUNK_TOKENS, DEFAULT_URGENT_TOKENS, bloat)
+    env_warn = os.environ.get("AGY_CONTEXT_WARN_TOKENS")
+    env_urgent = os.environ.get("AGY_CONTEXT_URGENT_TOKENS")
+    warn_val = int(compaction_ceiling * 0.60)
+    urgent_val = int(compaction_ceiling * 0.80)
+    if env_warn:
+        try:
+            warn_val = max(1_000, int(env_warn))
+        except ValueError:
+            pass
+    if env_urgent:
+        try:
+            urgent_val = max(warn_val, int(env_urgent))
+        except ValueError:
+            pass
     return Thresholds(
-        warn_tokens=int(compaction_ceiling * 0.60),
+        warn_tokens=warn_val,
         eof_tokens=min(DEFAULT_EOF_CHUNK_TOKENS, int(compaction_ceiling * 0.70)),
-        urgent_tokens=int(compaction_ceiling * 0.80),
+        urgent_tokens=urgent_val,
         bloat_tokens=bloat,
     )
 
@@ -1806,7 +1820,13 @@ def _scan_recent_nodes(
                             if isinstance(args, dict):
                                 fpath = str(args.get("Path") or args.get("AbsolutePath") or args.get("file_path") or "").strip()
                                 if fpath:
-                                    read_file_counts[fpath] = read_file_counts.get(fpath, 0) + 1
+                                    # Key by (path, line/byte range) so compliant sliced reads
+                                    # of a large file do not trigger false repeated-read rot alerts.
+                                    start_ln = args.get("StartLine", args.get("start_line", ""))
+                                    end_ln = args.get("EndLine", args.get("end_line", ""))
+                                    byte_off = args.get("ByteOffset", args.get("byte_offset", ""))
+                                    read_key = fpath if (start_ln == "" and end_ln == "" and byte_off == "") else f"{fpath}:{start_ln}:{end_ln}:{byte_off}"
+                                    read_file_counts[read_key] = read_file_counts.get(read_key, 0) + 1
             elif pre_compaction_node is None:
                 pre_compaction_node = node
             if not saw_user_turn:
@@ -2444,9 +2464,11 @@ def analyze_transcript(
     # One bad line at EOF is a normal mid-write partial; several means the transcript format drifted.
     if _scan.malformed_lines >= 2:
         degraded.append("malformed_lines")
+    cached_tot_applied = False
     if truncated_scan and resolved_conv_id and not hook_mode:
         cached_tot = _load_session_totals(path, resolved_conv_id, model_name, db_path, degraded)
         if cached_tot is not None:
+            cached_tot_applied = True
             session_cost = cached_tot["session_cost_usd"]
             session_savings = cached_tot["session_savings_usd"]
             session_cold_penalty = cached_tot["session_cold_penalty_usd"]
@@ -2521,7 +2543,13 @@ def analyze_transcript(
     latest_turn_ts = _parse_iso_ts(latest_created_at)
     total_session_ctx = total_session_inp + total_session_cached
     session_cache_hit_pct = round((total_session_cached / total_session_ctx) * 100.0, 1) if total_session_ctx > 0 else 0.0
-    if total_uncached_in_cost > 0:
+    if cached_tot_applied:
+        full_in_base = session_cost + session_savings
+        if full_in_base > 0:
+            effective_cache_hit_pct = round(max(0.0, (session_savings / full_in_base) * 100.0), 1)
+        else:
+            effective_cache_hit_pct = session_cache_hit_pct
+    elif total_uncached_in_cost > 0:
         effective_cache_hit_pct = round(max(0.0, (1.0 - (total_actual_in_cost / total_uncached_in_cost)) * 100.0), 1)
     else:
         effective_cache_hit_pct = session_cache_hit_pct
@@ -3506,6 +3534,128 @@ def read_qa_quota_snapshot() -> dict[str, Any] | None:
     return {"quota_pools": pools, "raw": latest}
 
 
+def compute_top_context_eaters(
+    transcript_path: str | Path | None,
+    *,
+    limit: int = 5,
+    max_nodes: int = 160,
+) -> list[dict[str, Any]]:
+    """Attribute recent tool-output token bloat to exact files, commands, or tools."""
+    if not transcript_path:
+        return []
+    path = Path(transcript_path)
+    if not path.is_file():
+        return []
+    nodes: list[dict[str, Any]] = []
+    for node in iter_jsonl_backward(path):
+        nodes.append(node)
+        if len(nodes) >= max_nodes:
+            break
+    nodes.reverse()
+
+    by_label: dict[str, dict[str, Any]] = {}
+    pending_calls: list[tuple[str, str]] = []
+    for node in nodes:
+        ntype = str(node.get("type") or "")
+        if ntype == "PLANNER_RESPONSE":
+            pending_calls = []
+            for tc in node.get("toolCalls") or node.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("name") or tc.get("toolName") or "tool")
+                targs = tc.get("args") or tc.get("arguments") or {}
+                target = ""
+                if isinstance(targs, dict):
+                    raw_path = targs.get("Path") or targs.get("AbsolutePath") or targs.get("file_path") or targs.get("TargetFile")
+                    raw_cmd = targs.get("CommandLine") or targs.get("command")
+                    if raw_path:
+                        target = Path(str(raw_path)).name
+                    elif raw_cmd:
+                        cmd_s = " ".join(str(raw_cmd).split())
+                        target = cmd_s[:42] + ("…" if len(cmd_s) > 42 else "")
+                label = f"{tname}: {target}" if target else tname
+                pending_calls.append((tname, label))
+        elif ntype in ("TOOL_RESPONSE", "TOOL_RESULT", "GENERIC") or "tool" in ntype.lower():
+            raw_content = node.get("content") or node.get("text") or node.get("output") or ""
+            ntext = raw_content if isinstance(raw_content, str) else json.dumps(raw_content, ensure_ascii=False)
+            est_tok = max(0, (len(ntext) + 3) // 4)
+            if est_tok < 200:
+                if pending_calls:
+                    pending_calls.pop(0)
+                continue
+            if pending_calls:
+                tname, label = pending_calls.pop(0)
+            else:
+                tname = str(node.get("tool_name") or node.get("toolName") or "tool_output")
+                label = tname
+            rec = by_label.setdefault(label, {"label": label, "tool": tname, "tokens": 0, "calls": 0})
+            rec["tokens"] += est_tok
+            rec["calls"] += 1
+
+    ranked = sorted(by_label.values(), key=lambda r: (-int(r["tokens"]), r["label"]))
+    return ranked[:limit]
+
+
+def compute_personal_roi(days: int = 7, max_sessions: int = 25) -> dict[str, Any]:
+    """Compute personal ROI (cache hit %, savings, cold penalty, heaviest sessions) over recent history."""
+    cutoff_ts = time.time() - max(1, days) * 86400.0
+    convs = list_recent_conversations(limit=max_sessions)
+    total_turns = 0
+    total_cost = 0.0
+    total_savings = 0.0
+    total_cold_penalty = 0.0
+    weighted_hit_sum = 0.0
+    weighted_hit_turns = 0
+    heaviest: list[dict[str, Any]] = []
+    sessions_analyzed = 0
+
+    for c in convs:
+        tpath = c.get("transcript_path")
+        if not tpath:
+            continue
+        p = Path(tpath)
+        try:
+            if p.stat().st_mtime < cutoff_ts:
+                continue
+        except OSError:
+            continue
+        m = analyze_transcript(transcript_path=p, include_subagents=False, use_cooldowns=False, hook_mode=True)
+        if not m.get("has_planner_data"):
+            continue
+        sessions_analyzed += 1
+        s_turns = int(m.get("turn_count") or len(m.get("recent_turns") or []) or 1)
+        total_turns += s_turns
+        total_cost += float(m.get("session_cost_usd") or 0.0)
+        total_savings += float(m.get("session_cache_savings_usd") or 0.0)
+        s_cold = float(m.get("session_cold_cache_penalty_usd") or 0.0)
+        total_cold_penalty += s_cold
+        s_hit = float(m.get("session_cache_hit_pct") if m.get("session_cache_hit_pct") is not None else (m.get("cache_hit_pct") or 0.0))
+        weighted_hit_sum += s_hit * s_turns
+        weighted_hit_turns += s_turns
+        heaviest.append({
+            "conversation_id": m.get("conversation_id") or c.get("conversation_id") or "",
+            "title": (m.get("title") or c.get("title") or "")[:60],
+            "model": m.get("model") or "unknown",
+            "total_context_tokens": int(m.get("total_context_tokens") or 0),
+            "cache_hit_pct": round(s_hit, 1),
+            "session_cost_usd": round(float(m.get("session_cost_usd") or 0.0), 4),
+            "cold_penalty_usd": round(s_cold, 4),
+        })
+
+    avg_cache_hit = round(weighted_hit_sum / weighted_hit_turns, 1) if weighted_hit_turns > 0 else 0.0
+    heaviest.sort(key=lambda r: (-r["session_cost_usd"], -r["total_context_tokens"]))
+    return {
+        "days": days,
+        "sessions_analyzed": sessions_analyzed,
+        "total_turns": total_turns,
+        "avg_cache_hit_pct": avg_cache_hit,
+        "total_cost_usd": round(total_cost, 4),
+        "total_cache_savings_usd": round(total_savings, 4),
+        "total_cold_penalty_usd": round(total_cold_penalty, 4),
+        "heaviest_sessions": heaviest[:5],
+    }
+
+
 def format_statusline(metrics: dict[str, Any], style: str = "pill") -> str:
     """Render a compact 1-line statusline for Antigravity CLI / tmux / shells."""
     if not metrics.get("found") or not metrics.get("has_planner_data"):
@@ -3536,11 +3686,33 @@ if __name__ == "__main__":
     parser.add_argument("--statusline", action="store_true", help="Print 1-line statusline")
     parser.add_argument("--style", choices=("pill", "bar", "compact"), default="pill")
     parser.add_argument("--storage", action="store_true", help="Inspect Antigravity disk bloat")
+    parser.add_argument("--roi", action="store_true", help="Print personal 7-day cache & cost ROI report")
+    parser.add_argument("--days", type=int, default=7, help="Lookback window for --roi (default: 7)")
     parser.add_argument("--json", action="store_true", help="Output raw JSON")
     cli_args = parser.parse_args()
 
     if cli_args.storage:
         print(json.dumps(inspect_storage_bloat(), indent=2))
+    elif cli_args.roi:
+        roi = compute_personal_roi(days=cli_args.days)
+        if cli_args.json:
+            print(json.dumps(roi, indent=2))
+        else:
+            print(
+                f"AGY Scope Personal ROI (last {roi['days']}d | {roi['sessions_analyzed']} sessions, {roi['total_turns']} turns)\n"
+                f"  Avg Cache Hit:      {roi['avg_cache_hit_pct']}%\n"
+                f"  Estimated Spend:    ${roi['total_cost_usd']:.4f}\n"
+                f"  Saved via KV Cache: ${roi['total_cache_savings_usd']:.4f}\n"
+                f"  Cold-Cache Penalty: ${roi['total_cold_penalty_usd']:.4f}"
+            )
+            if roi["heaviest_sessions"]:
+                print("  Heaviest sessions:")
+                for s in roi["heaviest_sessions"]:
+                    label = s["title"] or s["conversation_id"][:10]
+                    print(
+                        f"    - {label}: ${s['session_cost_usd']:.4f} "
+                        f"({s['total_context_tokens']:,}t, cache {s['cache_hit_pct']}%, cold ${s['cold_penalty_usd']:.4f})"
+                    )
     else:
         res = analyze_transcript(
             transcript_path=cli_args.transcript_path,

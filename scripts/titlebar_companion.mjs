@@ -84,12 +84,12 @@ function resolveBrainDir() {
   }
   const home = os.homedir();
   const distro = process.env.WSL_DISTRO_NAME || 'Ubuntu';
-  const wslUser = process.env.USER || 'dev';
+  const wslUser = process.env.WSL_USER || process.env.USER || path.basename(home);
   const candidates =
     process.platform === 'win32'
       ? [
           path.join('\\\\wsl.localhost', distro, 'home', wslUser, '.gemini', 'antigravity-insiders', 'brain'),
-          path.join('\\\\wsl.localhost', 'Ubuntu', 'home', 'dev', '.gemini', 'antigravity-insiders', 'brain'),
+          path.join('\\\\wsl.localhost', distro, 'home', wslUser, '.gemini', 'antigravity', 'brain'),
           path.join(home, '.gemini', 'antigravity-insiders', 'brain'),
           path.join(home, '.gemini', 'antigravity', 'brain'),
         ]
@@ -690,14 +690,14 @@ foreach ($r in $roots) {
     if ($_.Name -like "*QA*") { return }
     $total++
     $sc = $ws.CreateShortcut($_.FullName)
-    if ($sc.TargetPath -like "*Antigravity - Insiders.exe*" -and $sc.Arguments -notlike "*--remote-debugging-port*") {
+    if (($sc.TargetPath -like "*Antigravity - Insiders.exe*" -or $sc.TargetPath -like "*Antigravity.exe*") -and $sc.Arguments -notlike "*--remote-debugging-port*") {
       $sc.Arguments = ("--remote-debugging-port=9229 " + $sc.Arguments).Trim()
       $sc.Save()
       $updated++
     }
   }
 }
-Write-Output "Updated $updated of $total Antigravity Insiders shortcut(s)."
+Write-Output "Updated $updated of $total Antigravity shortcut(s)."
 `;
   return new Promise((resolve) => {
     execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps], (err, stdout, stderr) => {

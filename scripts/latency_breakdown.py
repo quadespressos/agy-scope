@@ -43,18 +43,20 @@ def _parse_ts(value: Any) -> float | None:
 
 
 def load_nodes(path: str | Path, *, max_lines: int = 20000) -> list[dict[str, Any]]:
+    """Load up to the most recent max_lines JSON objects from a transcript."""
+    from collections import deque
+
     nodes: list[dict[str, Any]] = []
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            for i, line in enumerate(fh):
-                if i >= max_lines:
-                    break
-                try:
-                    node = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(node, dict):
-                    nodes.append(node)
+            recent_lines = deque(fh, maxlen=max_lines)
+        for line in recent_lines:
+            try:
+                node = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(node, dict):
+                nodes.append(node)
     except OSError:
         return []
     return nodes
@@ -97,10 +99,15 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         last_ts = ts
         if prev is not None and prev_ts is not None:
             gap = max(0.0, ts - prev_ts)
-            cat = _CATEGORY.get(str(prev.get("type")), "other")
+            cat = (
+                "user_idle"
+                if (prev.get("type") == "PLANNER_RESPONSE" and node.get("type") == "USER_EXPLICIT")
+                or prev.get("type") == "USER_EXPLICIT"
+                else _CATEGORY.get(str(prev.get("type")), "other")
+            )
             totals[cat] += gap
             perr = parse_error(prev)
-            if perr:
+            if perr and (perr["capacity"] or perr["http"] in (429, 503, 529)):
                 errors_by_model[perr["model"]] += 1
                 error_time_by_model[perr["model"]] += gap
                 timeouts += 1 if perr["timeout"] else 0

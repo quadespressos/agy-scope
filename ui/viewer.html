@@ -412,10 +412,23 @@
     .payload-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
     .payload-chip {
       display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 4px;
-      font-size: 10px; font-family: var(--font-mono);
+      font-size: 10px; font-family: var(--md-ref-typeface-mono);
       background: var(--md-sys-color-surface-container-high);
       color: var(--md-sys-color-on-surface-variant);
     }
+    .ttl-bar-track { height: 4px; border-radius: 9999px; background: var(--md-sys-color-surface-container-high); overflow: hidden; margin-top: 4px; }
+    .ttl-bar-fill { height: 100%; width: 0%; border-radius: 9999px; background: var(--md-sys-color-success); transition: width 0.6s linear, background-color 0.25s ease; }
+    .ttl-bar-fill.cooling { background: var(--md-sys-color-warning); }
+    .ttl-bar-fill.cold, .ttl-bar-fill.expired { background: var(--md-sys-color-error); }
+    .parent-crumb { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 10px; background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); font-size: 11.5px; font-weight: 600; }
+    .eaters-list { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+    .eater-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
+    .eater-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--md-sys-color-on-surface); }
+    .eater-bar-wrap { flex: 0 0 72px; height: 5px; border-radius: 9999px; background: var(--md-sys-color-surface-container-high); overflow: hidden; }
+    .eater-bar-fill { height: 100%; background: var(--md-sys-color-primary); border-radius: 9999px; }
+    .subagent-row-clickable { cursor: pointer; }
+    .subagent-row-clickable:hover td { background: var(--md-sys-color-surface-container-high); }
+    .handoff-textarea { width: 100%; box-sizing: border-box; resize: none; border: 1px solid var(--md-sys-color-outline-variant); font-family: var(--md-ref-typeface-mono); }
 
     /* Session Binding Strip */
     .session-strip {
@@ -1397,6 +1410,11 @@
         </div>
       </div>
 
+      <div class="parent-crumb hidden" id="parentCrumb">
+        <span id="parentCrumbLabel">Inspecting swarm worker</span>
+        <button type="button" class="pill-btn compact" id="backToParentBtn">← Back to Parent</button>
+      </div>
+
       <div class="session-strip" id="sessionBind">
         <div class="session-strip-left">
           <span class="session-dot" aria-hidden="true"></span>
@@ -1455,6 +1473,7 @@
             </div>
             <div class="kpi-val" id="cacheHit">0%</div>
             <div class="kpi-sub" id="cacheSub">Gap: — · Streak: 0 misses</div>
+            <div class="ttl-bar-track" aria-hidden="true"><div class="ttl-bar-fill" id="cacheTtlFill"></div></div>
           </div>
 
           <div class="kpi-card">
@@ -1509,7 +1528,7 @@
             <span class="runway-title" id="runwayTitle">200K Compaction Runway &amp; Token Breakdown</span>
             <div class="seg-toggle" role="group" aria-label="Runway view mode">
               <button type="button" class="seg-btn" id="runwayBarBtn" aria-pressed="true">Bar</button>
-              <button type="button" class="seg-btn" id="runwayGridBtn" aria-pressed="false">10×10 Grid</button>
+              <button type="button" class="seg-btn" id="runwayGridBtn" aria-pressed="false">100-Cell Grid</button>
             </div>
           </div>
           <div class="mono" style="font-size:11px;color:var(--md-sys-color-on-surface-variant)" id="runwayMeta">120K warn · 140K EOF-chunk · 160K urgent</div>
@@ -1550,7 +1569,15 @@
           </div>
         </div>
 
-        <div class="alerts-list" id="alertsList"></div>
+        <div class="alerts-list" id="alertsList" aria-live="polite"></div>
+
+        <div class="runway-card hidden" id="topEatersCard">
+          <div class="runway-top">
+            <span class="runway-title">Top Context Eaters</span>
+            <span class="mono" style="font-size:11px;color:var(--md-sys-color-on-surface-variant)" id="topEatersMeta">Recent tool outputs</span>
+          </div>
+          <div class="eaters-list" id="topEatersList"></div>
+        </div>
 
         <div class="runway-card hidden" id="subagentsCard">
           <div class="runway-top">
@@ -1653,9 +1680,10 @@
         <svg width="20" height="20" viewBox="0 -960 960 960" fill="currentColor"><path d="m256-200-56-56 224-224-224-224 56-56 224 224 224-224 56 56-224 224 224 224-56 56-224-224-224 224Z"/></svg>
       </button>
     </div>
-    <pre class="handoff-pre" id="handoffText">Generating handoff...</pre>
+    <textarea class="handoff-pre handoff-textarea" id="handoffText" rows="10" aria-label="Editable clean session handoff prompt">Generating handoff...</textarea>
     <div class="dialog-actions">
       <button class="pill-btn tonal" id="closeDialogBtn2">Close</button>
+      <button class="pill-btn tonal" id="copyCompactBtn" title="Copy a focused /compact command">Copy /compact</button>
       <button class="pill-btn tonal hidden" id="attachHandoffBtn">Attach to Next Message</button>
       <button class="pill-btn tonal hidden" id="newSessionHandoffBtn">Start Fresh Session</button>
       <button class="pill-btn" id="copyHandoffBtn">Copy Prompt</button>
@@ -1792,7 +1820,7 @@
         if (bgSecondary) rs.setProperty('--md-sys-color-surface-container', bgSecondary);
         if (txtPrimary) rs.setProperty('--md-sys-color-on-surface', txtPrimary);
         if (txtSecondary) rs.setProperty('--md-sys-color-on-surface-variant', txtSecondary);
-        if (fontSans) rs.setProperty('--md-sys-typescale-font-plain', fontSans);
+        if (fontSans) rs.setProperty('--md-ref-typeface-plain', fontSans);
       }
       const hostConvId = ctx.conversationId || ctx.conversation_id || ctx.sessionId || ctx.session_id || ctx.conversation?.id;
       if (hostConvId && typeof hostConvId === 'string') {
@@ -1931,9 +1959,11 @@
       state.conversations = Array.isArray(payload.conversations) ? payload.conversations : [];
       state.metrics = payload.metrics || { found: false };
       state.insights = Array.isArray(payload.insights?.models) ? payload.insights.models : [];
+      state.usageRollups = (payload.insights && typeof payload.insights.usage_rollups === 'object' && payload.insights.usage_rollups) ? payload.insights.usage_rollups : {};
       state.dailyTrends = Array.isArray(payload.daily_trends) ? payload.daily_trends : [];
       state.storage = payload.storage || null;
       state.ruleBloat = payload.rule_bloat || null;
+      state.topContextEaters = Array.isArray(payload.top_context_eaters) ? payload.top_context_eaters : [];
       if (!state.followLatest && state.metrics.conversation_id && !state.conversationId) {
         state.conversationId = state.metrics.conversation_id;
       }
@@ -1971,6 +2001,12 @@
           warmthState = 'cooling';
         }
         el.textContent = `${warmth} · Steps: ${steps}`;
+        const ttlFill = document.getElementById('cacheTtlFill');
+        if (ttlFill) {
+          const pctRem = cliffS > 0 ? Math.max(0, Math.min(100, (rem / cliffS) * 100)) : 0;
+          ttlFill.style.width = `${pctRem.toFixed(1)}%`;
+          ttlFill.className = `ttl-bar-fill ${warmthState}`;
+        }
         if (cacheHitEl) {
           cacheHitEl.classList.toggle('stale', warmthState === 'expired' || warmthState === 'cold');
         }
@@ -2174,9 +2210,15 @@
         convLabel.textContent = activeTitle || shortId;
       }
       const bindEl = document.getElementById('sessionBindText');
+      const isPinned = !state.followLatest && Boolean(state.conversationId);
       if (bindEl) {
-        const modeTxt = state.pinnedSessionId ? 'Pinned' : 'Auto-follow';
+        const modeTxt = isPinned ? 'Pinned' : 'Auto-follow';
         bindEl.textContent = activeId ? `Session ${activeId.slice(0, 8)} · ${modeTxt}` : 'No session bound';
+      }
+      const pinBtn = document.getElementById('pinCurrentBtn');
+      if (pinBtn) {
+        pinBtn.textContent = isPinned ? 'Unpin' : 'Pin current';
+        pinBtn.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
       }
       convTrigger.title = activeId ? `${activeTitle ? activeTitle + ' — ' : ''}${activeId}` : 'Following latest active conversation';
 
@@ -2206,7 +2248,7 @@
         document.getElementById('alertsList').innerHTML = '';
         document.getElementById('subagentsCard').classList.add('hidden');
         renderTrendChart([], 200000);
-        document.getElementById('turnsBody').innerHTML = '<tr><td colspan="6" style="text-align:center;opacity:0.7">No turns recorded yet.</td></tr>';
+        document.getElementById('turnsBody').innerHTML = '<tr><td colspan="7" style="text-align:center;opacity:0.7">No turns recorded yet.</td></tr>';
         renderInsights();
         return;
       }
@@ -2298,10 +2340,10 @@
             const btn = e.target.closest('.scope-pill');
             if (!btn) return;
             state.valueScope = btn.dataset.scope || 'all_time';
-            renderMetrics(state.metrics);
+            renderAll();
           });
         }
-        const rollups = state.insights?.usage_rollups || {};
+        const rollups = state.usageRollups || {};
         const hasAllTime = Number(rollups.all_time?.turns || 0) > 0;
         const scope = state.valueScope || (hasAllTime ? 'all_time' : 'session');
         valueHero.querySelectorAll('.scope-pill').forEach((b) => {
@@ -2543,6 +2585,13 @@
             const turns = Array.isArray(state.metrics?.recent_turns) ? state.metrics.recent_turns : [];
             const chosenTurn = targetTurn || turns.slice().reverse().find((t) => t.status && t.status !== 'Healthy')?.turn || turns[turns.length - 1]?.turn;
             if (chosenTurn) {
+              if (!state.proMode) {
+                state.proMode = true;
+                document.body.classList.add('pro-mode');
+                document.getElementById('viewModeToggle')?.querySelectorAll('.scope-pill').forEach((b) => {
+                  b.setAttribute('aria-pressed', b.dataset.mode === 'pro' ? 'true' : 'false');
+                });
+              }
               state.expandedTurn = chosenTurn;
               renderTurns();
               const row = document.querySelector(`#turnsBody tr.turn-row[data-turn="${chosenTurn}"]`);
@@ -2611,13 +2660,45 @@
       if (toggleAlertsBtn) {
         toggleAlertsBtn.addEventListener('click', () => {
           state.showAllAlerts = !state.showAllAlerts;
-          renderMetrics(state.metrics);
+          renderAll();
         });
       }
 
       renderTurns();
+      renderTopContextEaters();
       renderSubagents(m);
       renderInsights();
+      const crumb = document.getElementById('parentCrumb');
+      if (crumb) {
+        const showCrumb = Boolean(state.parentSessionId && !state.followLatest && state.conversationId && state.conversationId !== state.parentSessionId);
+        crumb.classList.toggle('hidden', !showCrumb);
+      }
+    }
+
+    function renderTopContextEaters() {
+      const card = document.getElementById('topEatersCard');
+      const list = document.getElementById('topEatersList');
+      if (!card || !list) return;
+      const items = Array.isArray(state.topContextEaters) ? state.topContextEaters : [];
+      if (!items.length) {
+        card.classList.add('hidden');
+        list.innerHTML = '';
+        return;
+      }
+      card.classList.remove('hidden');
+      const maxTok = Math.max(1, ...items.map((x) => Number(x.tokens || 0)));
+      list.innerHTML = items.map((x) => {
+        const tok = Number(x.tokens || 0);
+        const pct = Math.max(4, Math.min(100, Math.round((tok / maxTok) * 100)));
+        const calls = Number(x.calls || 1);
+        return `<div class="eater-row" title="${esc(x.label)} (${calls}x)">
+          <span class="eater-label mono">${esc(x.label)}</span>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <div class="eater-bar-wrap"><div class="eater-bar-fill" style="width:${pct}%"></div></div>
+            <span class="mono muted" style="min-width:52px;text-align:right;">~${tok.toLocaleString()}t</span>
+          </div>
+        </div>`;
+      }).join('');
     }
 
     function normalizeMemberStatus(s) {
@@ -2708,7 +2789,10 @@
           s.wake_mode ? `wake=${s.wake_mode}` : '',
         ].filter(Boolean).join(' · ');
         const shortM = formatShortModel(s.model);
-        return `<tr>
+        const cid = String(s.conversation_id || '');
+        const clickCls = cid ? 'subagent-row-clickable' : '';
+        const cidAttr = cid ? ` data-cid="${esc(cid)}" data-label="${esc(label)}"` : '';
+        return `<tr class="${clickCls}"${cidAttr}>
           <td class="mono" title="${esc(tipParts)}">
             <div>${esc(label)}${kindTag}${thrashTag}</div>
             <div class="sub-meta muted">${esc(shortM)} · ${esc(wsMode)}</div>
@@ -2723,6 +2807,26 @@
           <td class="mono num">${fmtUsd(s.cost_usd)}</td>
         </tr>`;
       }).join('') || '<tr><td colspan="9" style="text-align:center;opacity:0.7">No spawned swarm workers yet.</td></tr>';
+      if (!body.dataset.drillBound) {
+        body.dataset.drillBound = '1';
+        body.addEventListener('click', (e) => {
+          const row = e.target.closest('tr[data-cid]');
+          if (!row) return;
+          const targetCid = row.dataset.cid;
+          if (!targetCid) return;
+          const curId = state.followLatest ? (state.metrics?.conversation_id || '') : state.conversationId;
+          if (curId && curId !== targetCid && !state.parentSessionId) {
+            state.parentSessionId = curId;
+          }
+          const lbl = document.getElementById('parentCrumbLabel');
+          if (lbl) lbl.textContent = `Inspecting worker: ${row.dataset.label || targetCid.slice(0, 8)}`;
+          state.etag = '';
+          state.followLatest = false;
+          state.conversationId = targetCid;
+          showSnackbar('Inspecting worker ' + (row.dataset.label || targetCid.slice(0, 8)));
+          refresh(true);
+        });
+      }
     }
 
     function renderTrendChart(turns, ceiling) {
@@ -3073,12 +3177,18 @@
       if (rBtn) rBtn.setAttribute('aria-busy', 'true');
       try {
         const args = (!state.followLatest && state.conversationId) ? { conversation_id: state.conversationId } : {};
-        if (state.etag) args.etag = state.etag;
+        if (state.etag && !force) args.etag = state.etag;
         const res = await request('tools/call', {
           name: 'app_get_dashboard',
           arguments: args,
         });
-        if (res?.structuredContent) applyDashboard(res.structuredContent);
+        if (res?.structuredContent) {
+          if (res.structuredContent.unchanged && force) {
+            showSnackbar('Up to date');
+          } else {
+            applyDashboard(res.structuredContent);
+          }
+        }
       } catch (err) {
         if (!state.metrics) {
           document.getElementById('modelSub').textContent = 'Telemetry unavailable — click Refresh to retry';
@@ -3090,8 +3200,15 @@
       }
     }
 
+    function saveUiPref(k, v) {
+      try { localStorage.setItem('agy_scope_' + k, String(v)); } catch {}
+    }
+    function loadUiPref(k) {
+      try { return localStorage.getItem('agy_scope_' + k); } catch { return null; }
+    }
     function setRunwayMode(mode) {
       state.runwayMode = mode;
+      saveUiPref('runwayMode', mode);
       const isMatrix = mode === 'matrix';
       document.getElementById('runwayBarWrap')?.classList.toggle('hidden', isMatrix);
       document.getElementById('runwayMatrix')?.classList.toggle('hidden', !isMatrix);
@@ -3113,6 +3230,7 @@
         if (!btn) return;
         const isPro = btn.dataset.mode === 'pro';
         state.proMode = isPro;
+        saveUiPref('proMode', isPro ? '1' : '0');
         document.body.classList.toggle('pro-mode', isPro);
         viewModeToggle.querySelectorAll('.scope-pill').forEach((b) => {
           b.setAttribute('aria-pressed', b.dataset.mode === (isPro ? 'pro' : 'simple') ? 'true' : 'false');
@@ -3407,10 +3525,10 @@
 
     const dialog = document.getElementById('handoffDialog');
     document.getElementById('handoffBtn').addEventListener('click', async () => {
-      document.getElementById('handoffText').textContent = 'Generating clean handoff…';
+      document.getElementById('handoffText').value = 'Generating clean handoff…';
       dialog.showModal();
       if (!inIframe) {
-        document.getElementById('handoffText').textContent = '## Clean Session Handoff\n- **Previous Context:** 142,400 tokens (Cache hit: 88.4%)\n- **Goal / Next Step:** Continue feature implementation cleanly.\n- **Key Files:**\n- `src/app/page.tsx`';
+        document.getElementById('handoffText').value = '## Clean Session Handoff\n- **Previous Context:** 142,400 tokens (Cache hit: 88.4%)\n- **Goal / Next Step:** Continue feature implementation cleanly.\n- **Key Files:**\n- `src/app/page.tsx`';
         return;
       }
       try {
@@ -3441,32 +3559,64 @@
             'Handoff tools failed:\n' + errors.map((e) => `- ${e}`).join('\n') +
             '\n\nCopy this text, start a new conversation and paste it as the first prompt.';
         }
-        document.getElementById('handoffText').textContent = text;
+        document.getElementById('handoffText').value = text;
       } catch (err) {
-        document.getElementById('handoffText').textContent = 'Error: ' + err.message;
+        document.getElementById('handoffText').value = 'Error: ' + err.message;
       }
     });
+    document.getElementById('backToParentBtn')?.addEventListener('click', () => {
+      const parentId = state.parentSessionId;
+      state.parentSessionId = '';
+      state.etag = '';
+      if (parentId) {
+        state.followLatest = false;
+        state.conversationId = parentId;
+      } else {
+        state.followLatest = true;
+        state.conversationId = '';
+      }
+      showSnackbar('Returned to parent session');
+      refresh(true);
+    });
     document.getElementById('pinCurrentBtn')?.addEventListener('click', () => {
+      if (!state.followLatest && state.conversationId) {
+        state.etag = '';
+        state.followLatest = true;
+        state.conversationId = '';
+        state.parentSessionId = '';
+        showSnackbar('Auto-following latest session');
+        refresh(true);
+        return;
+      }
       const id = (state.metrics?.conversation_id || '') || (state.conversations[0]?.conversation_id || '');
       if (!id) { showSnackbar('No current session found'); return; }
       state.etag = '';
       state.followLatest = false;
       state.conversationId = id;
       showSnackbar('Pinned to ' + id.slice(0, 8));
-      refresh();
+      refresh(true);
     });
     document.getElementById('closeDialogBtn').addEventListener('click', () => dialog.close());
     document.getElementById('closeDialogBtn2').addEventListener('click', () => dialog.close());
+    document.getElementById('copyCompactBtn')?.addEventListener('click', async () => {
+      const cmd = '/compact Preserve active goal, modified files, decisions, and verification status; drop verbose tool outputs.';
+      try {
+        await navigator.clipboard.writeText(cmd);
+        showSnackbar('Copied /compact command');
+      } catch {
+        showSnackbar(cmd);
+      }
+    });
     document.getElementById('copyHandoffBtn').addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(document.getElementById('handoffText').textContent);
+        await navigator.clipboard.writeText(document.getElementById('handoffText').value);
         showSnackbar('Handoff prompt copied');
       } catch {
         showSnackbar('Select and copy manually');
       }
     });
     document.getElementById('attachHandoffBtn').addEventListener('click', async () => {
-      const text = document.getElementById('handoffText').textContent;
+      const text = document.getElementById('handoffText').value;
       if (!inIframe || !text) return;
       try {
         await request('ui/update-model-context', { content: [{ type: 'text', text }] });
@@ -3477,7 +3627,7 @@
       }
     });
     document.getElementById('newSessionHandoffBtn').addEventListener('click', async () => {
-      const text = document.getElementById('handoffText').textContent;
+      const text = document.getElementById('handoffText').value;
       if (!inIframe || !text) return;
       try {
         await request('ui/message', {
@@ -3571,6 +3721,17 @@
           document.getElementById('modelSub').textContent = 'Connection error — click Refresh to retry';
         }
         showSnackbar('Init error: ' + err.message);
+      }
+      if (loadUiPref('proMode') === '1') {
+        state.proMode = true;
+        document.body.classList.add('pro-mode');
+        document.getElementById('viewModeToggle')?.querySelectorAll('.scope-pill').forEach((b) => {
+          b.setAttribute('aria-pressed', b.dataset.mode === 'pro' ? 'true' : 'false');
+        });
+      }
+      const savedRunway = loadUiPref('runwayMode');
+      if (savedRunway === 'matrix' || savedRunway === 'bar') {
+        setRunwayMode(savedRunway);
       }
     })();
   </script>

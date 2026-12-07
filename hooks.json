@@ -35,57 +35,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "manage_subagents",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./scripts/hook_runner.py PostToolUse",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "swarm",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./scripts/hook_runner.py PostToolUse",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./scripts/hook_runner.py PostToolUse",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./scripts/hook_runner.py PostToolUse",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "read_file|view_file",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python3 ./scripts/hook_runner.py PostToolUse",
-            "timeout": 5
-          }
-        ]
-      },
-      {
-        "matcher": "enter_plan_mode|exit_plan_mode",
+        "matcher": "manage_subagents|swarm|run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|read_file|view_file|enter_plan_mode|exit_plan_mode",
         "hooks": [
           {
             "type": "command",

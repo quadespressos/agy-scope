@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 STALE_MARGIN_S = 2.0
-STALE_TEXT = "AGY Scope server is older than code on disk: restart the plugin"
+STALE_TEXT = "AGY Scope server is older than code on disk: restart the plugin (toggle in Customizations -> Installed or restart Antigravity)"
 
 
 def code_mtime(scripts_dir: Path | None = None) -> float:
@@ -22,6 +22,12 @@ def code_mtime(scripts_dir: Path | None = None) -> float:
             best = max(best, f.stat().st_mtime)
         except OSError:
             pass
+    ui_file = d.parent / "ui" / "viewer.html"
+    try:
+        if ui_file.is_file():
+            best = max(best, ui_file.stat().st_mtime)
+    except OSError:
+        pass
     return best
 
 

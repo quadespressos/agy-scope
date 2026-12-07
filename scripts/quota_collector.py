@@ -359,7 +359,9 @@ def append_quota_snapshot_if_changed(
 
         if file_path.is_file() and file_path.stat().st_size > MAX_SNAPSHOT_BYTES:
             lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP_SNAPSHOT_LINES:]
-            file_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            tmp_path = file_path.with_suffix(file_path.suffix + f".tmp.{os.getpid()}")
+            tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            os.replace(tmp_path, file_path)
 
         file_path.parent.mkdir(parents=True, exist_ok=True)
         with file_path.open("a", encoding="utf-8") as f:
@@ -606,7 +608,7 @@ def scan_language_server_log(
         if (has_light or has_heavy) and _LS_TRIGGERED_TRUE_RE.search(line):
             triggered_true += 1
         if _LS_FTS_CORTEX_RE.search(line) and (
-            "fail" in line.lower() or "error" in line.lower() or "CORTEX_TRAJECTORY" in line
+            "fail" in line.lower() or "error" in line.lower() or "retry" in line.lower()
         ):
             fts_loop_count += 1
 

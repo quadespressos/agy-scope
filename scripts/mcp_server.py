@@ -332,6 +332,7 @@ def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
     rule_bloat = tm.audit_rule_bloat(workspace_path=ws_path)
     conversations = tm.list_recent_conversations(limit=15)
     ls_diagnostics = qc.scan_language_server_log()
+    top_context_eaters = tm.compute_top_context_eaters(metrics.get("path")) if metrics.get("found") else []
     return {
         "etag": etag,
         "metrics": metrics,
@@ -341,6 +342,7 @@ def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
         "rule_bloat": rule_bloat,
         "conversations": conversations,
         "ls_diagnostics": ls_diagnostics,
+        "top_context_eaters": top_context_eaters,
     }
 
 
@@ -407,8 +409,31 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 tm.write_pattern_state(metrics)
             except Exception:
                 pass
+        detail = str(safe_args.get("detail") or "summary").strip().lower()
+        if detail == "full":
+            text_out = json.dumps(metrics, indent=2, ensure_ascii=True)
+        else:
+            ctx = int(metrics.get("total_context_tokens") or 0)
+            ceil = int(metrics.get("compaction_ceiling") or 200_000)
+            pct = round((ctx / max(1, ceil)) * 100.0, 1)
+            cache = metrics.get("cache_hit_pct", 0.0)
+            cost = float(metrics.get("session_cost_usd") or 0.0)
+            saved = float(metrics.get("session_cache_savings_usd") or 0.0)
+            model = metrics.get("model") or "unknown"
+            alerts = metrics.get("alerts") or []
+            lines = [
+                f"AGY Scope: {ctx:,} / {ceil:,} tokens ({pct}%) | Cache hit: {cache}% | Model: {model}",
+                f"Session cost: ${cost:.4f} (saved ${saved:.4f}) | Turns: {metrics.get('turn_count', 0)}",
+            ]
+            if alerts:
+                lines.append("Alerts:")
+                for a in alerts[:5]:
+                    lines.append(f"- {a}")
+                if len(alerts) > 5:
+                    lines.append(f"- (+{len(alerts) - 5} more; pass detail='full' for full JSON)")
+            text_out = "\n".join(lines)
         return {
-            "content": [{"type": "text", "text": json.dumps(metrics, indent=2, ensure_ascii=True)}],
+            "content": [{"type": "text", "text": text_out}],
             "structuredContent": metrics,
         }
 

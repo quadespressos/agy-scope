@@ -17,10 +17,12 @@ _MODEL_PRICING: list[tuple[tuple[str, ...], tuple[float, float, float, str]]] = 
     (("carbon", "argon"), (4.00, 0.20, 20.00, "Gemini 4 Carbon/Argon")),
     (("neon",), (3.00, 0.15, 15.00, "Gemini 4 Neon")),
     (("hydrogen",), (1.50, 0.075, 7.50, "Gemini 4 Hydrogen")),
+    (("gpt", "o1", "o3", "o4"), (2.50, 1.25, 10.00, "GPT / Reasoning")),
     (("pro", "gemini-4", "gemini-3", "gemini-2.5"), (1.25, 0.3125, 10.00, "Gemini Pro")),
+    (("haiku",), (0.80, 0.08, 4.00, "Claude Haiku")),
+    (("opus-4.5", "opus-4-5", "opus-4.6", "opus-4-6"), (5.00, 0.50, 25.00, "Claude Opus")),
     (("opus",), (15.00, 1.50, 75.00, "Claude Opus")),
     (("sonnet", "claude"), (3.00, 0.30, 15.00, "Claude Sonnet")),
-    (("gpt", "o1", "o3", "o4"), (2.50, 1.25, 10.00, "GPT / Reasoning")),
 ]
 _DEFAULT_PRICING = (1.50, 0.075, 7.50, "Gemini 4 Hydrogen")
 

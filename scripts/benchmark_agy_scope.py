@@ -620,7 +620,10 @@ def _bench_kpi4_mcp_resilience(tmp: Path) -> dict[str, Any]:
         "initialize_ok": responses.get(1, {}).get("result", {}).get("serverInfo", {}).get("name") == "agy-scope",
         "ping_ok": responses.get(2, {}).get("result") == {},
         "tools_list_ok": len(responses.get(3, {}).get("result", {}).get("tools", [])) >= 6,
-        "get_context_health_found": "100000" in responses.get(4, {}).get("result", {}).get("content", [{}])[0].get("text", ""),
+        "get_context_health_found": (
+            "100000" in responses.get(4, {}).get("result", {}).get("content", [{}])[0].get("text", "")
+            or "100,000" in responses.get(4, {}).get("result", {}).get("content", [{}])[0].get("text", "")
+        ),
         "missing_transcript_graceful": "not found" in responses.get(5, {}).get("result", {}).get("content", [{}])[0].get("text", ""),
         "prepare_clean_handoff_ok": "100,000 tokens" in responses.get(6, {}).get("result", {}).get("content", [{}])[0].get("text", ""),
         "get_learned_insights_ok": "total_recorded_turns" in responses.get(7, {}).get("result", {}).get("content", [{}])[0].get("text", ""),

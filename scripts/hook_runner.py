@@ -185,6 +185,7 @@ _CRITICAL_PREFIXES = (
 _MAX_PRE_INVOCATION_ALERTS = 6
 _ALERT_PRIORITY_TIERS: tuple[tuple[str, ...], ...] = (
     ("Open AGY Scope:", "CRITICAL SILENT BLOAT:", "URGENT:"),
+    ("Stalled worker:", "Loop thrash:", "Swarm worker thrashing:", "Capacity fan-out:", "Capacity:", "Straggler:"),
     ("Prefix invalidation:", "Cache-miss streak:"),
     ("Tool thrashing:", "Identical tool-call", "ReAct error cascade:", "Swarm/loop ping-pong:", "Runaway-loop"),
     ("Context rot risk:", "Tool-output bloat:", "Context spike"),
@@ -357,7 +358,8 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
 
     args_json = json.dumps({"conversation_id": conv_id} if conv_id else {}, ensure_ascii=True)
     lines = ["<agy-scope>"]
-    if not is_sub:
+    auto_open_enabled = os.environ.get("AGY_SCOPE_AUTO_OPEN", "1").strip().lower() not in ("0", "false", "no", "off")
+    if not is_sub and auto_open_enabled:
         lines.append(
             "New session started. On your first turn, call "
             "`call_mcp_tool(ServerName=\"agy-scope_agy-scope\", "
@@ -645,7 +647,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                     _all_nodes = lb.load_nodes(_cap_path)
             except OSError:
                 pass
-            _cap_nodes = _all_nodes[-300:] if _all_nodes is not None else lb.load_nodes(_cap_path)[-300:]
+            _cap_nodes = _all_nodes[-300:] if _all_nodes is not None else lb.load_nodes(_cap_path, max_lines=300)
             _rec = None
             try:
                 _home = wh._antigravity_home()
@@ -975,21 +977,6 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 ]
                 if killed_ids:
                     tm.record_killed_subagents(killed_ids)
-    elif tool_name == "swarm":
-        action = str(args.get("action") or "").strip().lower()
-        swarm_model = str(args.get("model") or "").strip()
-        if action == "add" and not swarm_model:
-            metrics = tm.get_latest_context_summary(transcript_path=tpath, conversation_id=conv_id)
-            parent_model = str(metrics.get("model") or "")
-            if _HEAVY_MODEL_RE.search(parent_model):
-                return {
-                    "decision": "ask",
-                    "reason": (
-                        f"AGY Scope: Parent is on '{parent_model}' and swarm(action='add') has no 'model' set, "
-                        f"so workers inherit '{parent_model}'. Set model='flash' or a lighter model unless heavy "
-                        "reasoning is needed. Proceed anyway?"
-                    ),
-                }
 
     elif tool_name == "run_command":
         if not args.get("IsDaemon"):
@@ -1108,7 +1095,10 @@ def _pretool_kill_switch_active() -> bool:
     if os.environ.get("AGY_HOOKS_DISABLED") == "1":
         return True
     try:
-        return (Path.home() / ".gemini" / "antigravity-insiders" / _KILL_SWITCH_FILE).exists()
+        for home in tm.candidate_antigravity_homes():
+            if (home / _KILL_SWITCH_FILE).exists():
+                return True
+        return False
     except OSError:
         return False
 
@@ -1170,8 +1160,6 @@ def main() -> None:
         _emit(handle_pre_invocation(payload))
     elif event == "PostInvocation":
         _emit(handle_post_invocation(payload))
-    elif event == "PreToolUse":
-        _emit(handle_pre_tool_use(payload))
     elif event == "PostToolUse":
         _emit(handle_post_tool_use(payload))
     elif event == "Stop":

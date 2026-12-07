@@ -82,6 +82,8 @@ def mark_opened(conversation_id: str | None, *, path: Path | None = None) -> Non
 
 def should_remind(conversation_id: str | None, *, path: Path | None = None) -> bool:
     """True (and counts the reminder) while the pane has not been pinned for this conversation."""
+    if os.environ.get("AGY_SCOPE_AUTO_OPEN", "1").strip().lower() in ("0", "false", "no", "off"):
+        return False
     if not conversation_id:
         return False
     p = path or _state_path()
