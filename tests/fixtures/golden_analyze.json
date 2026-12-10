@@ -13,8 +13,8 @@
   "avg_tps": null,
   "avg_ttft_s": null,
   "burn_anomaly_multiplier": 3.19,
-  "burn_cost_per_hour": 1.309,
-  "burn_tokens_per_min": 50983.1,
+  "burn_cost_per_hour": 1.271,
+  "burn_tokens_per_min": 50594.4,
   "cache_hit_pct": 88.6,
   "cache_miss_attribution": {
     "cause": "cold_start",
@@ -32,6 +32,7 @@
   "compaction_count": 0,
   "compaction_delta_tokens": null,
   "compaction_detected": false,
+  "compaction_event_key": "",
   "compaction_guides": {
     "compaction_samples": 0,
     "getting_heavy_tokens": 317440,
@@ -406,6 +407,7 @@
     "tool_turns": 12
   },
   "total_context_tokens": 70000,
+  "turn_count": 12,
   "why_changed": {
     "detail": "Model switched from gemini-4-flash (warm cache preserved).",
     "kind": "model_switch",

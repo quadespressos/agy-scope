@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _isolated_env  # noqa: E402,F401  (isolates HOME/ANTIGRAVITY_HOME before importing scripts)
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import mcp_server  # noqa: E402
@@ -100,6 +102,29 @@ class TestP1Upgrades(unittest.TestCase):
         self.assertIn('id="copyCompactBtn"', html)
         self.assertIn("<textarea class=\"handoff-pre handoff-textarea\" id=\"handoffText\"", html)
         self.assertIn("saveUiPref(", html)
+        self.assertIn("copyTextWithFallback(", html)
+        self.assertIn("execCommand('copy')", html)
+
+    def test_top_context_eaters_strips_quotes_and_newlines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "transcript.jsonl"
+            nodes = [
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-07T10:00:00Z",
+                    "toolCalls": [
+                        {"name": "read_file", "args": {"Path": '"/repo/favorite_case_studies.md"'}},
+                        {"name": "run_command", "args": {"CommandLine": "python3 -c '\\nimport sys\\nprint(1)'"}},
+                    ],
+                },
+                {"type": "TOOL_RESULT", "created_at": "2026-12-07T10:00:01Z", "content": "a" * 4000},
+                {"type": "TOOL_RESULT", "created_at": "2026-12-07T10:00:02Z", "content": "b" * 8000},
+            ]
+            tp.write_text("\n".join(json.dumps(n) for n in nodes) + "\n", encoding="utf-8")
+            eaters = tm.compute_top_context_eaters(tp, limit=5)
+            labels = [e["label"] for e in eaters]
+            self.assertIn("read_file: favorite_case_studies.md", labels)
+            self.assertIn("run_command: python3 -c ' import sys print(1)'", labels)
 
 
 if __name__ == "__main__":

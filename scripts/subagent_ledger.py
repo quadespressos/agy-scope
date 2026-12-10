@@ -2,12 +2,100 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 _LEDGER_TTL_S = 7 * 86400
+_WRITE_RETRIES = 4
+_WRITE_RETRY_SLEEP_S = 0.05
+_LOCK_TIMEOUT_S = 2.0
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path | str, *, timeout_s: float = _LOCK_TIMEOUT_S) -> Iterator[bool]:
+    """Best-effort exclusive inter-process lock (fcntl on POSIX, msvcrt on Windows).
+
+    Yields True when the lock was acquired, False when locking is unavailable or timed out (callers
+    proceed unlocked rather than block a hook past its host timeout).
+    """
+    fh = None
+    locked = False
+    mode = ""
+    try:
+        try:
+            fh = open(str(lock_path), "a+b")
+        except OSError:
+            fh = None
+        if fh is not None:
+            deadline = time.monotonic() + max(0.0, timeout_s)
+            try:
+                import fcntl  # POSIX
+
+                mode = "fcntl"
+                while True:
+                    try:
+                        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except (BlockingIOError, PermissionError):
+                        if time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+            except ImportError:
+                try:
+                    import msvcrt  # Windows
+
+                    mode = "msvcrt"
+                    fh.seek(0)
+                    while True:
+                        try:
+                            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                            locked = True
+                            break
+                        except OSError:
+                            if time.monotonic() >= deadline:
+                                break
+                            time.sleep(0.01)
+                except ImportError:
+                    mode = ""
+            except OSError:
+                locked = False
+        yield locked
+    finally:
+        if fh is not None:
+            if locked:
+                try:
+                    if mode == "fcntl":
+                        import fcntl
+
+                        fcntl.flock(fh, fcntl.LOCK_UN)
+                    elif mode == "msvcrt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def replace_with_retry(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+    """os.replace that retries briefly on PermissionError (Windows AV/indexer briefly holding dst)."""
+    for attempt in range(_WRITE_RETRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == _WRITE_RETRIES - 1:
+                raise
+            time.sleep(_WRITE_RETRY_SLEEP_S * (attempt + 1))
 
 
 def _ledger_path(homes_fn: Callable[[], list[Path]]) -> Path:
@@ -41,7 +129,7 @@ def _load_ledger(target: Path) -> dict[str, float]:
                 continue
             if k and now - ts <= _LEDGER_TTL_S:
                 out[str(k)] = ts
-    return {k: v for k, v in out.items() if now - v <= _LEDGER_TTL_S}
+    return out
 
 
 def record_killed_subagents(
@@ -52,27 +140,19 @@ def record_killed_subagents(
 ) -> None:
     """Persist killed subagent IDs (with timestamp, 7-day TTL) under an exclusive file lock."""
     target = ledger_file or _ledger_path(homes_fn)
-    lock_fh = None
-    try:
-        try:
-            import fcntl  # POSIX only
-
-            lock_fh = open(str(target) + ".lock", "a")
-            fcntl.flock(lock_fh, fcntl.LOCK_EX)
-        except Exception:
-            lock_fh = None
+    with file_lock(str(target) + ".lock"):
         merged = _load_ledger(target)
         now = time.time()
         for x in ids:
             if x:
                 merged[str(x)] = now
-        atomic_write_fn(target, merged, prefix=".cg_killed_")
-    finally:
-        if lock_fh is not None:
-            try:
-                lock_fh.close()
-            except Exception:
-                pass
+        # atomic_write_fn returns False (rather than raising) when os.replace fails, e.g. a transient
+        # Windows PermissionError while another process has the ledger open; retry a few times.
+        for attempt in range(_WRITE_RETRIES):
+            ok = atomic_write_fn(target, merged, prefix=".cg_killed_")
+            if ok is not False:
+                break
+            time.sleep(_WRITE_RETRY_SLEEP_S * (attempt + 1))
 
 
 def is_killed_subagent(
@@ -83,4 +163,5 @@ def is_killed_subagent(
     if not conversation_id:
         return False
     target = ledger_file or _ledger_path(homes_fn)
-    return conversation_id in _load_ledger(target)
+    with file_lock(str(target) + ".lock"):
+        return conversation_id in _load_ledger(target)

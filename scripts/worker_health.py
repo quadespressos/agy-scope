@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -107,7 +108,7 @@ def stalled_workers(
 ) -> str | None:
     now = time.time() if now is None else now
     stalled: list[tuple[str, float, bool]] = []
-    for wid in worker_ids:
+    for wid in dict.fromkeys(worker_ids):
         if reported and wid in reported:
             continue
         p = _worker_transcript(brain, wid)
@@ -152,7 +153,7 @@ def trivial_workers(
     """Fast no-edit workers. Read-only research that delivered a real report (more than
     TRIVIAL_MAX_TOOL_CALLS tool calls) is legitimate and not counted."""
     trivial: list[str] = []
-    for wid in worker_ids:
+    for wid in dict.fromkeys(worker_ids):
         nodes = (
             worker_nodes[wid]
             if worker_nodes is not None and wid in worker_nodes
@@ -193,7 +194,7 @@ def loop_thrash_workers(
 ) -> str | None:
     """Detect active workers with high edit/tool churn that haven't finished or reported yet."""
     thrashing: list[tuple[str, int, int]] = []
-    for wid in worker_ids:
+    for wid in dict.fromkeys(worker_ids):
         if reported and wid in reported:
             continue
         nodes = (
@@ -227,11 +228,21 @@ def idle_budget(events: dict[str, Any]) -> str | None:
     msgs = sorted(ts for ts, _ in events["worker_msgs"])
     if not launches or not msgs:
         return None
-    idle = 0.0
+    intervals: list[tuple[float, float]] = []
     for ln in launches:
         nxt = next((m for m in msgs if m >= ln["ts"]), None)
         if nxt is not None:
-            idle += min(nxt - ln["ts"], ACTIVE_GAP_CAP_S)
+            end_ts = min(nxt, ln["ts"] + ACTIVE_GAP_CAP_S)
+            if end_ts > ln["ts"]:
+                intervals.append((ln["ts"], end_ts))
+    intervals.sort()
+    merged: list[list[float]] = []
+    for start_ts, end_ts in intervals:
+        if merged and start_ts <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end_ts)
+        else:
+            merged.append([start_ts, end_ts])
+    idle = sum(end_ts - start_ts for start_ts, end_ts in merged)
     all_ts = sorted([ln["ts"] for ln in launches] + msgs)
     active = sum(min(b - a, ACTIVE_GAP_CAP_S) for a, b in zip(all_ts, all_ts[1:]))
     if active <= 0 or idle < IDLE_BUDGET_MIN_S:
@@ -247,27 +258,55 @@ def idle_budget(events: dict[str, Any]) -> str | None:
 
 # ---- per-model reliability -------------------------------------------------
 
+_EFFORT_SUFFIX_RE = re.compile(r"[-_](?:xhigh|minimal|medium|high|low)$", re.IGNORECASE)
 
-def compute_model_error_rates(brain: Path, *, max_bytes: int = 12 * 1024 * 1024) -> dict[str, dict[str, Any]]:
+
+def _normalize_model_name(model: str) -> str:
+    """Strip trailing effort/thinking suffixes so capacity errors join to step counts."""
+    return _EFFORT_SUFFIX_RE.sub("", (model or "").strip())
+
+
+def compute_model_error_rates(
+    brain: Path,
+    *,
+    max_bytes: int = 12 * 1024 * 1024,
+    max_files: int | None = None,
+) -> dict[str, dict[str, Any]]:
     steps: dict[str, int] = {}
     errors: dict[str, int] = {}
+    candidates: list[tuple[float, Path]] = []
     for tp in brain.glob("*/.system_generated/logs/transcript.jsonl"):
         try:
-            if tp.stat().st_size > max_bytes:
+            st = tp.stat()
+            if st.st_size > max_bytes:
                 continue
+            candidates.append((st.st_mtime, tp))
         except OSError:
             continue
+    if max_files is not None and len(candidates) > max_files:
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        candidates = candidates[:max_files]
+    for _, tp in candidates:
         for node in lb.load_nodes(tp):
             if node.get("type") == "PLANNER_RESPONSE" and node.get("model"):
-                steps[node["model"]] = steps.get(node["model"], 0) + 1
+                m = _normalize_model_name(str(node["model"]))
+                if m:
+                    steps[m] = steps.get(m, 0) + 1
             else:
                 perr = lb.parse_error(node)
                 if perr and perr["capacity"]:
-                    errors[perr["model"]] = errors.get(perr["model"], 0) + 1
+                    em = _normalize_model_name(str(perr["model"]))
+                    if em:
+                        errors[em] = errors.get(em, 0) + 1
     out: dict[str, dict[str, Any]] = {}
-    for model, n in steps.items():
+    for model in sorted(steps.keys() | errors.keys()):
+        n = steps.get(model, 0)
         e = errors.get(model, 0)
-        out[model] = {"steps": n, "errors": e, "per100": round(100.0 * e / n, 2) if n else 0.0}
+        out[model] = {
+            "steps": n,
+            "errors": e,
+            "per100": round(100.0 * e / n, 2) if n else (100.0 if e else 0.0),
+        }
     return out
 
 
@@ -291,20 +330,32 @@ def load_rates(home: Path, *, now: float | None = None) -> tuple[dict[str, dict[
 def save_rates(home: Path, rates: dict[str, dict[str, Any]]) -> None:
     p = rates_cache_path(home)
     p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import subagent_ledger as _sl
+
+        lock_ctx = _sl.file_lock(str(p) + ".lock")
+        replace_fn = _sl.replace_with_retry
+    except Exception:
+        from contextlib import nullcontext
+
+        lock_ctx = nullcontext()
+        replace_fn = os.replace
+
     tmp_path: str | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(p.parent),
-            prefix=f".{p.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(json.dumps({"computed_at": time.time(), "rates": rates}, indent=2))
-        os.replace(tmp_path, p)
-        tmp_path = None
+        with lock_ctx:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(p.parent),
+                prefix=f".{p.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(json.dumps({"computed_at": time.time(), "rates": rates}, indent=2))
+            replace_fn(tmp_path, p)
+            tmp_path = None
     finally:
         if tmp_path is not None:
             try:
@@ -315,16 +366,35 @@ def save_rates(home: Path, rates: dict[str, dict[str, Any]]) -> None:
 
 def recommend_model(rates: dict[str, dict[str, Any]], *, avoid: str = "") -> str | None:
     """Best (lowest per100) model with enough samples, excluding the failing one."""
-    cands = [
-        (r["per100"], -r["steps"], m)
-        for m, r in rates.items()
-        if r.get("steps", 0) >= RATES_MIN_STEPS and m != avoid and not m.startswith("claude-opus")
-    ]
+    norm_avoid = _normalize_model_name(avoid)
+
+    def _num(v: Any) -> float | None:
+        if isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return f if f == f else None  # drop NaN
+
+    cands: list[tuple[float, float, str, Any]] = []
+    if not isinstance(rates, dict):
+        return None
+    for m, r in rates.items():
+        if not isinstance(m, str) or not isinstance(r, dict):
+            continue
+        steps = _num(r.get("steps"))
+        per100 = _num(r.get("per100"))
+        if steps is None or per100 is None or steps < RATES_MIN_STEPS:
+            continue
+        if _normalize_model_name(m) == norm_avoid or m.startswith("claude-opus"):
+            continue
+        cands.append((per100, -steps, m, r.get("per100")))
     if not cands:
         return None
-    cands.sort()
-    per100, _, model = cands[0]
-    return f"{model} ({per100} errors per 100 steps)"
+    cands.sort(key=lambda c: (c[0], c[1], c[2]))
+    _, _, model, raw_per100 = cands[0]
+    return f"{model} ({raw_per100} errors per 100 steps)"
 
 
 def _antigravity_home() -> Path | None:
@@ -336,11 +406,11 @@ def _antigravity_home() -> Path | None:
     return None
 
 
-def refresh_rates() -> dict[str, dict[str, Any]]:
+def refresh_rates(*, max_files: int | None = None) -> dict[str, dict[str, Any]]:
     home = _antigravity_home()
     if home is None:
         return {}
-    rates = compute_model_error_rates(home / "brain")
+    rates = compute_model_error_rates(home / "brain", max_files=max_files)
     save_rates(home, rates)
     return rates
 

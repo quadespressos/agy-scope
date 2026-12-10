@@ -8,7 +8,18 @@ from pathlib import Path
 from typing import Any
 
 _HOMES_TTL_S = 30.0
-_ENV_KEYS = ("ANTIGRAVITY_HOME", "GEMINI_HOME", "XDG_CONFIG_HOME", "APPDATA", "LOCALAPPDATA", "HOME", "USERPROFILE")
+_ENV_KEYS = (
+    "ANTIGRAVITY_HOME",
+    "GEMINI_HOME",
+    "XDG_CONFIG_HOME",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOME",
+    "USERPROFILE",
+    "AGY_SCOPE_NO_WSL_DISCOVERY",
+)
+# Set to 1 to skip the WSL2 /mnt/c/Users/* scan (tests, or a Linux-only Antigravity install).
+NO_WSL_DISCOVERY_ENV = "AGY_SCOPE_NO_WSL_DISCOVERY"
 _homes_cache: tuple[tuple[Any, ...], float, list[Path]] | None = None
 
 
@@ -24,8 +35,15 @@ def candidate_antigravity_homes() -> list[Path]:
     return list(result)
 
 
+def _env_flag(name: str) -> bool:
+    return (os.environ.get(name) or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def _discover_antigravity_homes() -> list[Path]:
-    """Return existing/candidate Antigravity data directories across OSes and WSL2."""
+    """Return existing/candidate Antigravity data directories across OSes and WSL2.
+
+    ANTIGRAVITY_HOME is authoritative: when set, only it (and its antigravity[-insiders] children) is returned.
+    """
     candidates: list[Path] = []
     seen: set[str] = set()
 
@@ -35,7 +53,15 @@ def _discover_antigravity_homes() -> list[Path]:
             seen.add(key)
             candidates.append(p)
 
-    for env_key in ("ANTIGRAVITY_HOME", "GEMINI_HOME"):
+    explicit = (os.environ.get("ANTIGRAVITY_HOME") or "").strip()
+    if explicit:
+        base = Path(os.path.expanduser(explicit))
+        _add(base)
+        _add(base / "antigravity-insiders")
+        _add(base / "antigravity")
+        return candidates
+
+    for env_key in ("GEMINI_HOME",):
         val = os.environ.get(env_key)
         if val:
             base = Path(os.path.expanduser(val))
@@ -64,7 +90,7 @@ def _discover_antigravity_homes() -> list[Path]:
             _add(wbase / "Antigravity")
 
     wsl_users = Path("/mnt/c/Users")
-    if wsl_users.is_dir():
+    if not _env_flag(NO_WSL_DISCOVERY_ENV) and wsl_users.is_dir():
         try:
             for udir in wsl_users.iterdir():
                 if not udir.is_dir() or udir.name in ("Public", "Default", "Default User", "All Users"):

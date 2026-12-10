@@ -15,6 +15,8 @@ from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _isolated_env  # noqa: E402,F401  (isolates HOME/ANTIGRAVITY_HOME before importing scripts)
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import benchmark_agy_scope  # noqa: E402
@@ -39,9 +41,14 @@ class TestAgyScope(unittest.TestCase):
         os.environ.pop("GEMINI_HOME", None)
         self._companion_patch = mock.patch.object(hook_runner, "_ensure_titlebar_companion", return_value=None)
         self._companion_patch.start()
+        # Never spawn the detached `worker_health.py --refresh` child from in-process hook runs
+        # (it outlives the test, leaks a ResourceWarning and could write to a real home).
+        self._refresh_patch = mock.patch.object(hook_runner, "_should_spawn_rates_refresh", return_value=False)
+        self._refresh_patch.start()
         mcp_server._storage_cache = None
 
     def tearDown(self) -> None:
+        self._refresh_patch.stop()
         self._companion_patch.stop()
         mcp_server._storage_cache = None
         for k, v in self._orig_env.items():
@@ -404,8 +411,10 @@ class TestAgyScope(unittest.TestCase):
             self.assertEqual(res["compaction_delta_tokens"], -40000)
             self.assertEqual(res["image_attachment_count"], 1)
             self.assertEqual(res["model_switches"], 1)
-            self.assertGreater(res["latest_turn_penalty_usd"], 0.0)
-            self.assertGreater(res["session_cold_cache_penalty_usd"], 0.0)
+            # The first turn after a compaction is an expected cold miss, so it carries no cold penalty.
+            self.assertEqual(res["latest_turn_penalty_usd"], 0.0)
+            # ...and the only cold turn in this transcript is that post-compaction one.
+            self.assertEqual(res["session_cold_cache_penalty_usd"], 0.0)
             self.assertEqual(res["cache_ttl_cliff_s"], 300)
             self.assertIsNotNone(res["latest_turn_ts"])
             self.assertTrue(any("Model/effort switch detected" in a for a in res["alerts"]))
@@ -1138,11 +1147,13 @@ class TestAgyScope(unittest.TestCase):
                     "transcriptPath": str(tp),
                     "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest tests/"}},
                 })
-                # 3. Whole-file read_file without StartLine
+                # 3. Whole-file read_file without StartLine (on a real >200-line file; unstat-able paths fail open)
+                big_read = Path(td) / "big.py"
+                big_read.write_text("\n".join(f"x = {i}" for i in range(400)), encoding="utf-8")
                 hook_runner.handle_post_tool_use({
                     "conversationId": conv_id,
                     "transcriptPath": str(tp),
-                    "toolCall": {"name": "read_file", "args": {"Path": "/tmp/big.py"}},
+                    "toolCall": {"name": "read_file", "args": {"Path": str(big_read)}},
                 })
                 # 4. Oversized multi_replace_file_content ReplacementChunks
                 big_chunk = "\n".join(f"line {i}" for i in range(160))
@@ -3002,6 +3013,77 @@ class TestAgyScope(unittest.TestCase):
             # 7. Blocked tool calls are recorded in usage_rollups.all_time.blocks
             insights = tl.get_learned_insights()
             self.assertGreaterEqual(insights["usage_rollups"]["all_time"]["blocks"], 2)
+
+    def test_dashboard_polls_quota_and_invalidates_etag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tp = root / "brain" / "conv-quota-etag" / ".system_generated" / "logs" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True, exist_ok=True)
+            _write_jsonl(
+                tp,
+                [
+                    {
+                        "type": "USER_INPUT",
+                        "text": "hello",
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-08T16:00:00Z",
+                        "completed_at": "2026-12-08T16:00:05Z",
+                        "model": "gemini-4-hydrogen-medium",
+                        "input_tokens": 1000,
+                        "cache_read_tokens": 0,
+                        "output_tokens": 100,
+                    },
+                ],
+            )
+            snap_file = root / "qa_quota_snapshots.jsonl"
+            snap_file.write_text(
+                json.dumps(
+                    {
+                        "capturedAt": "2026-12-08T16:00:00Z",
+                        "pools": [{"poolName": "Gemini 4", "remainingPct": 96.83}],
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(tm, "candidate_antigravity_homes", return_value=[root]), mock.patch(
+                "quota_collector.poll_and_record_quota"
+            ) as mock_poll:
+                p1 = mcp_server._build_dashboard_payload({"transcript_path": str(tp)})
+                mock_poll.assert_called_once_with(min_poll_interval_s=2.0, timeout_s=0.4)
+                self.assertEqual(p1["metrics"]["quota_pools"][0]["remainingPct"], 96.83)
+
+                # Second call stabilizes db_mtime; third call with p2's etag must short-circuit
+                p2 = mcp_server._build_dashboard_payload({"transcript_path": str(tp), "etag": p1["etag"]})
+                self.assertEqual(mock_poll.call_args_list[1].kwargs["min_poll_interval_s"], 15.0)
+                p2_cached = mcp_server._build_dashboard_payload({"transcript_path": str(tp), "etag": p2["etag"]})
+                self.assertTrue(p2_cached.get("unchanged"))
+
+                # Updating qa_quota_snapshots.jsonl must invalidate the ETag even if transcript is unchanged
+                snap_file.write_text(
+                    snap_file.read_text(encoding="utf-8")
+                    + json.dumps(
+                        {
+                            "capturedAt": "2026-12-08T16:02:00Z",
+                            "pools": [{"poolName": "Gemini 4", "remainingPct": 93.26}],
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                p3 = mcp_server._build_dashboard_payload({"transcript_path": str(tp), "etag": p2["etag"]})
+                self.assertFalse(p3.get("unchanged"))
+                self.assertNotEqual(p3["etag"], p2["etag"])
+                self.assertEqual(p3["metrics"]["quota_pools"][0]["remainingPct"], 93.26)
+
+                # Updating agy_scope_active_session.json must also invalidate the ETag
+                active_file = root / "agy_scope_active_session.json"
+                active_file.write_text(json.dumps({"conversation_id": "conv-quota-etag"}), encoding="utf-8")
+                p4 = mcp_server._build_dashboard_payload({"transcript_path": str(tp), "etag": p3["etag"]})
+                self.assertFalse(p4.get("unchanged"))
+                self.assertNotEqual(p4["etag"], p3["etag"])
 
 
 if __name__ == "__main__":

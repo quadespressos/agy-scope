@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -10,12 +12,23 @@ from pathlib import Path
 from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _isolated_env  # noqa: E402,F401  (isolates HOME/ANTIGRAVITY_HOME before importing scripts)
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import hook_runner  # noqa: E402
 import storage_and_bloat as sb  # noqa: E402
 import transcript_metrics as tm  # noqa: E402
+
+
+@contextlib.contextmanager
+def _fake_home(fake_home: Path):
+    """Patch Path.home and drop the GEMINI_HOME/ANTIGRAVITY_HOME overrides (set by test isolation),
+    which storage_and_bloat._gemini_base_dir would otherwise prefer over Path.home()."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GEMINI_HOME", "ANTIGRAVITY_HOME")}
+    with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(Path, "home", return_value=fake_home):
+        yield
 
 
 class TestStorageAndBloat(unittest.TestCase):
@@ -29,7 +42,7 @@ class TestStorageAndBloat(unittest.TestCase):
 
             # 12,000 chars in plugin rules (~3,000 tokens): under 20K budget, no workspace bloat -> not bloated
             (plugin_rules / "AGENTS.md").write_text("p" * 12_000, encoding="utf-8")
-            with mock.patch.object(Path, "home", return_value=fake_home):
+            with _fake_home(fake_home):
                 res = sb.audit_rule_bloat(str(ws))
             self.assertEqual(res["plugin_chars"], 12_000)
             self.assertEqual(res["user_workspace_chars"], 0)
@@ -41,7 +54,7 @@ class TestStorageAndBloat(unittest.TestCase):
 
             # Add 72,000 chars in workspace AGENTS.md -> total 84,000 chars (~21,000 tokens > 20,000 budget)
             (ws / "AGENTS.md").write_text("w" * 72_000, encoding="utf-8")
-            with mock.patch.object(Path, "home", return_value=fake_home):
+            with _fake_home(fake_home):
                 over = sb.audit_rule_bloat(str(ws))
             self.assertTrue(over["demotion_risk"])
             self.assertTrue(over["exceeds_budget"])
@@ -51,7 +64,7 @@ class TestStorageAndBloat(unittest.TestCase):
             self.assertEqual(over["largest_file"]["chars"], 72_000)
 
             with (
-                mock.patch.object(Path, "home", return_value=fake_home),
+                _fake_home(fake_home),
                 mock.patch.object(hook_runner, "_ensure_titlebar_companion"),
                 mock.patch.object(tm, "candidate_antigravity_homes", return_value=[fake_home / ".gemini" / "antigravity-insiders"]),
             ):
@@ -87,7 +100,7 @@ class TestStorageAndBloat(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            with mock.patch.object(Path, "home", return_value=fake_home):
+            with _fake_home(fake_home):
                 res = sb.audit_tool_bloat(lambda: [fake_home / ".gemini"], str(ws))
             self.assertEqual(res["mcp_server_count"], 2)
             self.assertEqual(res["eager_servers"], ["gemini-api-docs"])
@@ -96,7 +109,7 @@ class TestStorageAndBloat(unittest.TestCase):
             self.assertTrue(res["is_tool_bloated"])
 
             with (
-                mock.patch.object(Path, "home", return_value=fake_home),
+                _fake_home(fake_home),
                 mock.patch.object(hook_runner, "_ensure_titlebar_companion"),
                 mock.patch.object(tm, "candidate_antigravity_homes", return_value=[fake_home / ".gemini"]),
             ):

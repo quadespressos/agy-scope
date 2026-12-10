@@ -13,6 +13,8 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -24,7 +26,12 @@ import home_paths as hp
 DEFAULT_GAP_THRESHOLD_S = 120.0
 MIN_SAMPLES_FOR_ADAPTIVE_GAP = 8
 DEFAULT_GAP_WARN_COOLDOWN_S = 120.0
+# Bump when session_prefix_cache gains columns that older rows cannot provide (forces one full rescan).
+SESSION_TOTALS_VERSION = 2
+# Distinct over-ceiling context observations required before the learned ceiling may exceed the default.
+MIN_DISTINCT_CEILING_OBSERVATIONS = 2
 _INITIALIZED_DBS: set[str] = set()
+_INIT_LOCK = threading.Lock()
 
 
 def cache_min_floor(model: str) -> int:
@@ -88,127 +95,238 @@ def default_db_path() -> Path:
     return pd_dir / "agy_scope_stats.db"
 
 
+def _migrate_legacy_db_if_needed(target: Path) -> bool:
+    """Non-destructively copy legacy context_guard_stats.db to agy_scope_stats.db if target does not exist."""
+    if target.name != "agy_scope_stats.db" or target.exists():
+        return False
+    candidates: list[Path] = [
+        target.parent / "context_guard_stats.db",
+        target.parent.parent / "context-guard" / "context_guard_stats.db",
+        target.parent.parent / "context_guard_stats.db",
+        target.parent.parent.parent / "context_guard_stats.db",
+    ]
+    src: Path | None = None
+    for cand in candidates:
+        try:
+            if not cand.is_symlink() and cand.is_file() and cand.stat().st_size > 0:
+                src = cand
+                break
+        except OSError:
+            continue
+    if src is None:
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    src_conn: sqlite3.Connection | None = None
+    dst_conn: sqlite3.Connection | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=str(target.parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+        src_conn = sqlite3.connect(f"file:{src}?mode=ro", uri=True, timeout=1.0)
+        dst_conn = sqlite3.connect(tmp_path, timeout=1.0)
+        src_conn.backup(dst_conn)
+        dst_conn.close()
+        dst_conn = None
+        src_conn.close()
+        src_conn = None
+        if not target.exists():
+            os.replace(tmp_path, target)
+            tmp_path = None
+            return True
+    except (sqlite3.Error, OSError):
+        return False
+    finally:
+        for c in (dst_conn, src_conn):
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return False
+
+
 def _connect(db_path: Path | None = None) -> sqlite3.Connection:
     path = (db_path or default_db_path()).resolve()
     key = str(path)
-    needs_init = key not in _INITIALIZED_DBS or not path.exists()
+    with _INIT_LOCK:
+        needs_init = key not in _INITIALIZED_DBS or not path.exists()
+        if needs_init:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                _migrate_legacy_db_if_needed(path)
+    conn = sqlite3.connect(str(path), timeout=1.5)
+    try:
+        conn.execute("PRAGMA busy_timeout=1500;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+    except sqlite3.Error:
+        pass
     if needs_init:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=1.0)
-    if needs_init:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS turn_telemetry (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at TEXT DEFAULT (datetime('now')),
-                    conversation_id TEXT NOT NULL,
-                    model TEXT NOT NULL,
-                    total_context_tokens INTEGER NOT NULL,
-                    input_tokens INTEGER NOT NULL,
-                    cache_read_tokens INTEGER NOT NULL,
-                    cache_hit_pct REAL NOT NULL,
-                    inter_turn_gap_s REAL,
-                    is_cache_miss INTEGER NOT NULL,
-                    output_tokens INTEGER DEFAULT 0,
-                    weighted_burn_tokens INTEGER DEFAULT 0
+        with _INIT_LOCK:
+            if key in _INITIALIZED_DBS and path.exists():
+                return conn
+            try:
+                conn.execute("PRAGMA journal_mode=WAL;")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS turn_telemetry (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        created_at TEXT DEFAULT (datetime('now')),
+                        conversation_id TEXT NOT NULL,
+                        model TEXT NOT NULL,
+                        total_context_tokens INTEGER NOT NULL,
+                        input_tokens INTEGER NOT NULL,
+                        cache_read_tokens INTEGER NOT NULL,
+                        cache_hit_pct REAL NOT NULL,
+                        inter_turn_gap_s REAL,
+                        is_cache_miss INTEGER NOT NULL,
+                        output_tokens INTEGER DEFAULT 0,
+                        weighted_burn_tokens INTEGER DEFAULT 0,
+                        cost_usd REAL DEFAULT 0.0,
+                        cache_savings_usd REAL DEFAULT 0.0
+                    )
+                    """
                 )
-                """
-            )
-            for _col_def in ("output_tokens INTEGER DEFAULT 0", "weighted_burn_tokens INTEGER DEFAULT 0"):
+                for _col_def in (
+                    "output_tokens INTEGER DEFAULT 0",
+                    "weighted_burn_tokens INTEGER DEFAULT 0",
+                    "cost_usd REAL DEFAULT 0.0",
+                    "cache_savings_usd REAL DEFAULT 0.0",
+                ):
+                    try:
+                        conn.execute(f"ALTER TABLE turn_telemetry ADD COLUMN {_col_def}")
+                    except sqlite3.OperationalError:
+                        pass
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS conversation_milestones (
+                        conversation_id TEXT PRIMARY KEY,
+                        warned_120k INTEGER DEFAULT 0,
+                        warned_140k INTEGER DEFAULT 0,
+                        last_gap_warn_ts TEXT,
+                        last_compaction_count INTEGER DEFAULT 0
+                    )
+                    """
+                )
                 try:
-                    conn.execute(f"ALTER TABLE turn_telemetry ADD COLUMN {_col_def}")
+                    conn.execute("ALTER TABLE conversation_milestones ADD COLUMN last_compaction_count INTEGER DEFAULT 0")
                 except sqlite3.OperationalError:
                     pass
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS conversation_milestones (
-                    conversation_id TEXT PRIMARY KEY,
-                    warned_120k INTEGER DEFAULT 0,
-                    warned_140k INTEGER DEFAULT 0,
-                    last_gap_warn_ts TEXT,
-                    last_compaction_count INTEGER DEFAULT 0
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS model_ceilings (
+                        model TEXT PRIMARY KEY,
+                        max_observed_tokens INTEGER DEFAULT 0,
+                        last_compaction_pre_tokens INTEGER DEFAULT 0,
+                        compaction_samples INTEGER DEFAULT 0,
+                        compaction_history_json TEXT NOT NULL DEFAULT '[]',
+                        updated_at TEXT DEFAULT (datetime('now'))
+                    )
+                    """
                 )
-                """
-            )
-            try:
-                conn.execute("ALTER TABLE conversation_milestones ADD COLUMN last_compaction_count INTEGER DEFAULT 0")
-            except sqlite3.OperationalError:
-                pass
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS model_ceilings (
-                    model TEXT PRIMARY KEY,
-                    max_observed_tokens INTEGER DEFAULT 0,
-                    last_compaction_pre_tokens INTEGER DEFAULT 0,
-                    compaction_samples INTEGER DEFAULT 0,
-                    compaction_history_json TEXT NOT NULL DEFAULT '[]',
-                    updated_at TEXT DEFAULT (datetime('now'))
+                mc_cols = {r[1] for r in conn.execute("PRAGMA table_info(model_ceilings)")}
+                for _mc_col in (
+                    "compaction_history_json TEXT NOT NULL DEFAULT '[]'",
+                    "high_water_json TEXT NOT NULL DEFAULT '[]'",
+                ):
+                    if _mc_col.split()[0] not in mc_cols:
+                        try:
+                            conn.execute(f"ALTER TABLE model_ceilings ADD COLUMN {_mc_col}")
+                        except sqlite3.OperationalError:
+                            pass
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS compaction_events (
+                        event_key TEXT PRIMARY KEY,
+                        created_at TEXT DEFAULT (datetime('now'))
+                    )
+                    """
                 )
-                """
-            )
-            mc_cols = {r[1] for r in conn.execute("PRAGMA table_info(model_ceilings)")}
-            if "compaction_history_json" not in mc_cols:
-                conn.execute("ALTER TABLE model_ceilings ADD COLUMN compaction_history_json TEXT NOT NULL DEFAULT '[]'")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS session_prefix_cache (
-                    conversation_id TEXT PRIMARY KEY,
-                    file_size INTEGER NOT NULL,
-                    mtime_ns INTEGER NOT NULL,
-                    session_cost_usd REAL NOT NULL,
-                    session_savings_usd REAL NOT NULL,
-                    session_cold_penalty_usd REAL NOT NULL,
-                    total_inp INTEGER NOT NULL,
-                    total_cached INTEGER NOT NULL,
-                    compaction_count INTEGER NOT NULL
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS turn_record_marks (
+                        conversation_id TEXT PRIMARY KEY,
+                        last_turn_ts REAL NOT NULL DEFAULT 0
+                    )
+                    """
                 )
-                """
-            )
-            existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_prefix_cache)")}
-            if "tail_hash" not in existing_cols:
-                conn.execute("ALTER TABLE session_prefix_cache ADD COLUMN tail_hash TEXT NOT NULL DEFAULT ''")
-            if "inode" not in existing_cols:
-                conn.execute("ALTER TABLE session_prefix_cache ADD COLUMN inode INTEGER NOT NULL DEFAULT 0")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS pending_warnings (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    conversation_id TEXT NOT NULL,
-                    category TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    created_at TEXT DEFAULT (datetime('now'))
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS session_prefix_cache (
+                        conversation_id TEXT PRIMARY KEY,
+                        file_size INTEGER NOT NULL,
+                        mtime_ns INTEGER NOT NULL,
+                        session_cost_usd REAL NOT NULL,
+                        session_savings_usd REAL NOT NULL,
+                        session_cold_penalty_usd REAL NOT NULL,
+                        total_inp INTEGER NOT NULL,
+                        total_cached INTEGER NOT NULL,
+                        compaction_count INTEGER NOT NULL
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute("DELETE FROM pending_warnings WHERE id NOT IN (SELECT MIN(id) FROM pending_warnings GROUP BY conversation_id, category, message)")
-            conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_pending_warnings ON pending_warnings(conversation_id, category, message)")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS tool_call_streaks (
-                    conversation_id TEXT PRIMARY KEY,
-                    last_sig TEXT NOT NULL,
-                    streak INTEGER NOT NULL DEFAULT 1,
-                    updated_at TEXT DEFAULT (datetime('now'))
+                existing_cols = {r[1] for r in conn.execute("PRAGMA table_info(session_prefix_cache)")}
+                for _col_def in (
+                    "tail_hash TEXT NOT NULL DEFAULT ''",
+                    "inode INTEGER NOT NULL DEFAULT 0",
+                    "input_cost_usd REAL NOT NULL DEFAULT 0",
+                    "uncached_input_cost_usd REAL NOT NULL DEFAULT 0",
+                    "turn_count INTEGER NOT NULL DEFAULT 0",
+                    "cold_skip_pending INTEGER NOT NULL DEFAULT 0",
+                    "totals_version INTEGER NOT NULL DEFAULT 0",
+                ):
+                    if _col_def.split()[0] not in existing_cols:
+                        try:
+                            conn.execute(f"ALTER TABLE session_prefix_cache ADD COLUMN {_col_def}")
+                        except sqlite3.OperationalError:
+                            pass
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS pending_warnings (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        conversation_id TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        created_at TEXT DEFAULT (datetime('now'))
+                    )
+                    """
                 )
-                """
-            )
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS guardrail_blocks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    created_at TEXT DEFAULT (datetime('now')),
-                    kind TEXT NOT NULL,
-                    est_tokens_saved INTEGER NOT NULL DEFAULT 0
+                conn.execute("DELETE FROM pending_warnings WHERE id NOT IN (SELECT MIN(id) FROM pending_warnings GROUP BY conversation_id, category, message)")
+                conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_pending_warnings ON pending_warnings(conversation_id, category, message)")
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS tool_call_streaks (
+                        conversation_id TEXT PRIMARY KEY,
+                        last_sig TEXT NOT NULL,
+                        streak INTEGER NOT NULL DEFAULT 1,
+                        updated_at TEXT DEFAULT (datetime('now'))
+                    )
+                    """
                 )
-                """
-            )
-            conn.commit()
-            _INITIALIZED_DBS.add(key)
-        except Exception:
-            conn.close()
-            raise
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS guardrail_blocks (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        created_at TEXT DEFAULT (datetime('now')),
+                        kind TEXT NOT NULL,
+                        est_tokens_saved INTEGER NOT NULL DEFAULT 0
+                    )
+                    """
+                )
+                conn.commit()
+                _INITIALIZED_DBS.add(key)
+            except Exception:
+                conn.close()
+                raise
     return conn
 
 
@@ -234,32 +352,171 @@ def record_turn(
     output_tokens: int = 0,
     weighted_burn_tokens: int = 0,
     db_path: Path | None = None,
+    created_at_ts: float | None = None,
 ) -> None:
-    """Persist a single turn's token/cache/gap observation."""
+    """Persist a single turn's token/cache/gap observation.
+
+    weighted_burn_tokens <= 0 is filled from the shared quota weighting. created_at_ts (epoch seconds) stores
+    the turn's own time instead of "now", so backfilled turns land in the right quota interval.
+    """
     if not conversation_id or total_context_tokens <= 0:
         return
     is_miss = 1 if (cache_read_tokens == 0 and total_context_tokens >= cache_min_floor(model)) else 0
+    if weighted_burn_tokens <= 0:
+        weighted_burn_tokens = weighted_burn(input_tokens, cache_read_tokens, output_tokens, model)
     with _open_conn(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO turn_telemetry
-            (conversation_id, model, total_context_tokens, input_tokens, cache_read_tokens, cache_hit_pct, inter_turn_gap_s, is_cache_miss, output_tokens, weighted_burn_tokens)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                conversation_id,
-                model or "unknown",
-                int(total_context_tokens),
-                int(input_tokens),
-                int(cache_read_tokens),
-                float(cache_hit_pct),
-                float(inter_turn_gap_s) if inter_turn_gap_s is not None else None,
-                is_miss,
-                max(0, int(output_tokens)),
-                max(0, int(weighted_burn_tokens)),
-            ),
+        _insert_turn_row(
+            conn,
+            conversation_id=conversation_id,
+            model=model,
+            total_context_tokens=total_context_tokens,
+            input_tokens=input_tokens,
+            cache_read_tokens=cache_read_tokens,
+            cache_hit_pct=cache_hit_pct,
+            inter_turn_gap_s=inter_turn_gap_s,
+            is_miss=is_miss,
+            output_tokens=output_tokens,
+            weighted_burn_tokens=weighted_burn_tokens,
+            created_at_ts=created_at_ts,
         )
         conn.commit()
+
+
+def weighted_burn(fresh_input: int, cache_read: int, output: int, model: str | None) -> int:
+    """Quota-weighted burn tokens for a turn; delegates to the single quota_collector weighting."""
+    import quota_collector as qc  # noqa: PLC0415 - lazy: keeps telemetry import light
+
+    return qc.compute_weighted_burn_tokens(fresh_input, cache_read, output, model)
+
+
+def _insert_turn_row(
+    conn: sqlite3.Connection,
+    *,
+    conversation_id: str,
+    model: str,
+    total_context_tokens: int,
+    input_tokens: int,
+    cache_read_tokens: int,
+    cache_hit_pct: float,
+    inter_turn_gap_s: float | None,
+    is_miss: int,
+    output_tokens: int,
+    weighted_burn_tokens: int,
+    created_at_ts: float | None,
+    cost_usd: float | None = None,
+    cache_savings_usd: float | None = None,
+) -> None:
+    if cost_usd is None or cache_savings_usd is None:
+        est_cost, est_savings, _ = pc.estimate_turn_cost(
+            model or "unknown",
+            max(0, int(input_tokens)),
+            max(0, int(cache_read_tokens)),
+            max(0, int(output_tokens)),
+            _candidate_antigravity_homes,
+        )
+        if cost_usd is None:
+            cost_usd = est_cost
+        if cache_savings_usd is None:
+            cache_savings_usd = est_savings
+    created_sql = "datetime('now')" if created_at_ts is None else "datetime(?, 'unixepoch')"
+    params: list[Any] = [] if created_at_ts is None else [float(created_at_ts)]
+    conn.execute(
+        f"""
+        INSERT INTO turn_telemetry
+        (created_at, conversation_id, model, total_context_tokens, input_tokens, cache_read_tokens, cache_hit_pct, inter_turn_gap_s, is_cache_miss, output_tokens, weighted_burn_tokens, cost_usd, cache_savings_usd)
+        VALUES ({created_sql}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            *params,
+            conversation_id,
+            model or "unknown",
+            int(total_context_tokens),
+            int(input_tokens),
+            int(cache_read_tokens),
+            float(cache_hit_pct),
+            float(inter_turn_gap_s) if inter_turn_gap_s is not None else None,
+            is_miss,
+            max(0, int(output_tokens)),
+            max(0, int(weighted_burn_tokens)),
+            max(0.0, float(cost_usd)),
+            max(0.0, float(cache_savings_usd)),
+        ),
+    )
+
+
+def record_new_turns(
+    conversation_id: str,
+    recent_turns: list[dict[str, Any]],
+    *,
+    fallback_model: str = "",
+    db_path: Path | None = None,
+) -> int:
+    """Persist every planner turn newer than the last one recorded for this conversation.
+
+    recent_turns are analyze_transcript()["recent_turns"] rows (any order). A per-conversation high-water mark
+    (turn created_at, epoch seconds) makes repeated calls idempotent, so turns between two hook invocations are
+    not lost. Turns without a parseable timestamp are skipped. Returns the number of rows inserted.
+    """
+    if not conversation_id or not recent_turns:
+        return 0
+    import transcript_metrics as tm  # noqa: PLC0415 - lazy: transcript_metrics imports this module
+
+    dated: list[tuple[float, dict[str, Any]]] = []
+    for t in recent_turns:
+        if not isinstance(t, dict):
+            continue
+        ts = tm.parse_timestamp(t.get("created_at"))
+        if ts is not None:
+            dated.append((ts, t))
+    if not dated:
+        return 0
+    dated.sort(key=lambda x: x[0])
+    inserted = 0
+    with _open_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT last_turn_ts FROM turn_record_marks WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        last_ts = float(row[0]) if row else 0.0
+        newest = last_ts
+        for ts, t in dated:
+            if ts <= last_ts:
+                continue
+            model = str(t.get("model") or fallback_model or "unknown")
+            inp = max(0, int(t.get("input_tokens") or 0))
+            cached = max(0, int(t.get("cache_read_tokens") or 0))
+            out = max(0, int(t.get("output_tokens") or 0))
+            ctx = int(t.get("total_context_tokens") or (inp + cached))
+            if ctx <= 0:
+                continue
+            gap = t.get("gap_seconds")
+            _insert_turn_row(
+                conn,
+                conversation_id=conversation_id,
+                model=model,
+                total_context_tokens=ctx,
+                input_tokens=inp,
+                cache_read_tokens=cached,
+                cache_hit_pct=float(t.get("cache_hit_pct") or (cached * 100.0 / ctx)),
+                inter_turn_gap_s=float(gap) if isinstance(gap, (int, float)) else None,
+                is_miss=1 if (cached == 0 and ctx >= cache_min_floor(model)) else 0,
+                output_tokens=out,
+                weighted_burn_tokens=weighted_burn(inp, cached, out, model),
+                created_at_ts=ts,
+            )
+            inserted += 1
+            if ts > newest:
+                newest = ts
+        if newest > last_ts:
+            conn.execute(
+                """
+                INSERT INTO turn_record_marks (conversation_id, last_turn_ts) VALUES (?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET last_turn_ts = MAX(last_turn_ts, excluded.last_turn_ts)
+                """,
+                (conversation_id, newest),
+            )
+        conn.commit()
+    return inserted
 
 
 def query_recent_turns_for_calibration(
@@ -290,7 +547,8 @@ def query_recent_turns_for_calibration(
     for epoch_ms, model, inp, cached, out_tok, wt in rows:
         wt_val = int(wt or 0)
         if wt_val <= 0:
-            wt_val = round(max(0, int(inp or 0)) + max(0, int(cached or 0)) * 0.1 + max(0, int(out_tok or 0)) * 4.0)
+            # Legacy rows predate the stored weight: recompute with the same weighting as new rows.
+            wt_val = weighted_burn(int(inp or 0), int(cached or 0), int(out_tok or 0), str(model or ""))
         out.append(
             {
                 "epochMs": int(epoch_ms or 0),
@@ -315,7 +573,7 @@ def check_and_mark_milestones(
 ) -> dict[str, bool]:
     """Return which milestone alerts should fire right now (once per threshold)."""
     if not conversation_id:
-        return {"show_120k": warn_tokens <= total_context_tokens < eof_tokens, "show_140k": total_context_tokens >= eof_tokens}
+        return milestone_flags(total_context_tokens, warn_tokens=warn_tokens, eof_tokens=eof_tokens, urgent_tokens=urgent_tokens)
 
     with _open_conn(db_path) as conn:
         row = conn.execute(
@@ -324,8 +582,15 @@ def check_and_mark_milestones(
         ).fetchone()
         w120, w140 = (int(row[0]), int(row[1])) if row else (0, 0)
 
-        show_120k = total_context_tokens >= warn_tokens and total_context_tokens < eof_tokens and w120 == 0
-        show_140k = total_context_tokens >= eof_tokens and total_context_tokens < urgent_tokens and w140 == 0
+        flags = milestone_flags(
+            total_context_tokens,
+            warn_tokens=warn_tokens,
+            eof_tokens=eof_tokens,
+            urgent_tokens=urgent_tokens,
+            warned_warn=bool(w120),
+            warned_eof=bool(w140),
+        )
+        show_120k, show_140k = flags["show_120k"], flags["show_140k"]
 
         new_120 = 1 if (w120 or total_context_tokens >= warn_tokens) else 0
         new_140 = 1 if (w140 or total_context_tokens >= eof_tokens) else 0
@@ -342,6 +607,28 @@ def check_and_mark_milestones(
         )
         conn.commit()
     return {"show_120k": show_120k, "show_140k": show_140k}
+
+
+def milestone_flags(
+    total_context_tokens: int,
+    *,
+    warn_tokens: int,
+    eof_tokens: int,
+    urgent_tokens: int,
+    warned_warn: bool = False,
+    warned_eof: bool = False,
+) -> dict[str, bool]:
+    """Pure milestone rule: which of the warn ("show_120k") / EOF-chunking ("show_140k") alerts fire now.
+
+    The two are independent milestones below urgent. When EOF sits at or above warn (200K ceiling: warn 120K,
+    EOF 140K) a fresh EOF alert supersedes the warn alert; when EOF sits below warn (512K/1M ceilings: EOF
+    capped at 140K, warn at 60% of ceiling) each fires at its own threshold.
+    """
+    ctx = int(total_context_tokens)
+    below_urgent = ctx < urgent_tokens
+    show_eof = below_urgent and ctx >= eof_tokens and not warned_eof
+    show_warn = below_urgent and ctx >= warn_tokens and not warned_warn and not (show_eof and eof_tokens >= warn_tokens)
+    return {"show_120k": show_warn, "show_140k": show_eof}
 
 
 def reset_milestones_on_compaction(
@@ -449,15 +736,19 @@ def learned_gap_threshold(model: str, db_path: Path | None = None) -> float:
 
 def _ceiling_pool_key(model: str) -> str:
     """Normalize model ID by stripping thinking-effort suffixes so variants pool compaction data."""
-    m = (model or "").strip().lower()
-    if not m:
-        return ""
-    for sep in ("-", "_"):
-        for lvl in ("xhigh", "minimal", "medium", "high", "low"):
-            suffix = f"{sep}{lvl}"
-            if m.endswith(suffix):
-                return m[: -len(suffix)]
-    return m
+    return pc.split_effort_suffix((model or "").strip().lower())[0]
+
+
+def _json_int_list(raw: Any) -> list[int]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return [int(x) for x in parsed if isinstance(x, (int, float)) and x > 0]
 
 
 def _upsert_model_ceiling(
@@ -467,30 +758,29 @@ def _upsert_model_ceiling(
     pre_tok: int,
     comp_inc: int,
 ) -> None:
+    row = conn.execute(
+        "SELECT compaction_history_json, high_water_json FROM model_ceilings WHERE model = ?",
+        (key,),
+    ).fetchone()
     history_json = "[]"
     if pre_tok > 0:
-        row = conn.execute(
-            "SELECT compaction_history_json FROM model_ceilings WHERE model = ?",
-            (key,),
-        ).fetchone()
-        hist: list[int] = []
-        if row and row[0]:
-            try:
-                parsed = json.loads(row[0])
-                if isinstance(parsed, list):
-                    hist = [int(x) for x in parsed if isinstance(x, (int, float)) and x > 0]
-            except Exception:
-                hist = []
+        hist = _json_int_list(row[0] if row else None)
         hist.append(pre_tok)
         history_json = json.dumps(hist[-20:])
+    # Distinct context sizes seen above the family default ceiling: one spike alone never raises the ceiling.
+    high_water = _json_int_list(row[1] if row else None)
+    default_ceiling = pc._compaction_ceiling_for_model(key)[0]
+    if total_context_tokens > int(default_ceiling * 1.05) and int(total_context_tokens) not in high_water:
+        high_water = sorted(high_water + [int(total_context_tokens)])[-20:]
+    high_water_json = json.dumps(high_water)
 
     conn.execute(
         """
         INSERT INTO model_ceilings (
             model, max_observed_tokens, last_compaction_pre_tokens,
-            compaction_samples, compaction_history_json, updated_at
+            compaction_samples, compaction_history_json, high_water_json, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
         ON CONFLICT(model) DO UPDATE SET
             max_observed_tokens = MAX(model_ceilings.max_observed_tokens, excluded.max_observed_tokens),
             last_compaction_pre_tokens = CASE
@@ -502,9 +792,10 @@ def _upsert_model_ceiling(
                 WHEN excluded.compaction_samples > 0 THEN excluded.compaction_history_json
                 ELSE model_ceilings.compaction_history_json
             END,
+            high_water_json = excluded.high_water_json,
             updated_at = datetime('now')
         """,
-        (key, int(total_context_tokens), pre_tok, comp_inc, history_json),
+        (key, int(total_context_tokens), pre_tok, comp_inc, history_json, high_water_json),
     )
 
 
@@ -513,15 +804,28 @@ def record_model_ceiling_observation(
     total_context_tokens: int,
     *,
     pre_compaction_tokens: int | None = None,
+    conversation_id: str = "",
+    compaction_key: str = "",
     db_path: Path | None = None,
 ) -> None:
-    """Record observed max context and compaction drop thresholds per model (and effort-pooled family)."""
+    """Record observed max context and compaction drop thresholds per model (and effort-pooled family).
+
+    Each compaction is counted once: the PostInvocation hook re-reports the same pre-compaction size on every
+    turn while the compaction is inside the tail window. Events are keyed on (conversation_id, compaction_key)
+    when given, else (conversation_id or model pool, pre-compaction tokens).
+    """
     if not model or total_context_tokens <= 0:
         return
     pre_tok = int(pre_compaction_tokens) if (pre_compaction_tokens and pre_compaction_tokens >= 50000) else 0
-    comp_inc = 1 if pre_tok > 0 else 0
     pool_key = _ceiling_pool_key(model)
     with _open_conn(db_path) as conn:
+        if pre_tok > 0:
+            scope = conversation_id or f"pool={pool_key or model}"
+            event_key = f"{scope}|{compaction_key}" if (conversation_id and compaction_key) else f"{scope}|pre={pre_tok}"
+            cur = conn.execute("INSERT OR IGNORE INTO compaction_events (event_key) VALUES (?)", (event_key,))
+            if cur.rowcount == 0:
+                pre_tok = 0
+        comp_inc = 1 if pre_tok > 0 else 0
         _upsert_model_ceiling(conn, model, total_context_tokens, pre_tok, comp_inc)
         if pool_key and pool_key != model:
             _upsert_model_ceiling(conn, pool_key, total_context_tokens, pre_tok, comp_inc)
@@ -583,21 +887,41 @@ def get_compaction_guides(
 
 
 def learned_compaction_ceiling(model: str, default_ceiling: int, db_path: Path | None = None) -> int:
-    """Return learned compaction ceiling for a model if empirically observed higher."""
+    """Return learned compaction ceiling for a model if empirically observed higher.
+
+    AGY_COMPACTION_CEILING, when set, is authoritative. Otherwise the ceiling rises only on repeated evidence:
+    the upper median of >= 2 distinct compactions above the default, or >= MIN_DISTINCT_CEILING_OBSERVATIONS distinct
+    context sizes above 1.05x the default (the second-highest is used, so a single spike never sets it).
+    """
     if not model:
         return default_ceiling
+    env_val = os.environ.get("AGY_COMPACTION_CEILING")
+    if env_val is not None:
+        try:
+            return max(10_000, int(env_val))
+        except ValueError:
+            pass
+    pool_key = _ceiling_pool_key(model)
+    keys = [k for k in (pool_key, model) if k]
+    row = None
     with _open_conn(db_path) as conn:
-        row = conn.execute(
-            "SELECT max_observed_tokens, last_compaction_pre_tokens, compaction_samples FROM model_ceilings WHERE model = ?",
-            (model,),
-        ).fetchone()
+        for k in keys:
+            row = conn.execute(
+                "SELECT compaction_history_json, high_water_json FROM model_ceilings WHERE model = ?",
+                (k,),
+            ).fetchone()
+            if row:
+                break
     if not row:
         return default_ceiling
-    max_obs, last_pre, samples = int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
-    if samples >= 2 and last_pre > default_ceiling:
-        return last_pre
-    if max_obs > int(default_ceiling * 1.05):
-        return max_obs
+    hist = sorted(_json_int_list(row[0]))
+    if len(hist) >= 2:
+        upper_median = hist[len(hist) // 2]
+        if upper_median > default_ceiling:
+            return upper_median
+    high = sorted(x for x in _json_int_list(row[1]) if x > int(default_ceiling * 1.05))
+    if len(high) >= MIN_DISTINCT_CEILING_OBSERVATIONS:
+        return high[-2]
     return default_ceiling
 
 
@@ -612,7 +936,8 @@ def get_session_prefix_state(
             """
             SELECT file_size, mtime_ns, session_cost_usd, session_savings_usd,
                    session_cold_penalty_usd, total_inp, total_cached, compaction_count,
-                   tail_hash, inode
+                   tail_hash, inode, input_cost_usd, uncached_input_cost_usd, turn_count,
+                   cold_skip_pending, totals_version
             FROM session_prefix_cache
             WHERE conversation_id = ?
             """,
@@ -631,33 +956,11 @@ def get_session_prefix_state(
         "compaction_count": int(row[7]),
         "tail_hash": str(row[8] or ""),
         "inode": int(row[9] or 0),
-    }
-
-
-def get_cached_session_totals(
-    conversation_id: str, file_size: int, mtime_ns: int, db_path: Path | None = None
-) -> dict[str, Any] | None:
-    if not conversation_id:
-        return None
-    with _open_conn(db_path) as conn:
-        row = conn.execute(
-            """
-            SELECT session_cost_usd, session_savings_usd, session_cold_penalty_usd,
-                   total_inp, total_cached, compaction_count
-            FROM session_prefix_cache
-            WHERE conversation_id = ? AND file_size = ? AND mtime_ns = ?
-            """,
-            (conversation_id, int(file_size), int(mtime_ns)),
-        ).fetchone()
-    if not row:
-        return None
-    return {
-        "session_cost_usd": float(row[0]),
-        "session_savings_usd": float(row[1]),
-        "session_cold_penalty_usd": float(row[2]),
-        "total_inp": int(row[3]),
-        "total_cached": int(row[4]),
-        "compaction_count": int(row[5]),
+        "input_cost_usd": float(row[10] or 0.0),
+        "uncached_input_cost_usd": float(row[11] or 0.0),
+        "turn_count": int(row[12] or 0),
+        "cold_skip_pending": bool(row[13]),
+        "totals_version": int(row[14] or 0),
     }
 
 
@@ -678,8 +981,9 @@ def save_cached_session_totals(
             """
             INSERT INTO session_prefix_cache
             (conversation_id, file_size, mtime_ns, session_cost_usd, session_savings_usd,
-             session_cold_penalty_usd, total_inp, total_cached, compaction_count, tail_hash, inode)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             session_cold_penalty_usd, total_inp, total_cached, compaction_count, tail_hash, inode,
+             input_cost_usd, uncached_input_cost_usd, turn_count, cold_skip_pending, totals_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(conversation_id) DO UPDATE SET
                 file_size = excluded.file_size,
                 mtime_ns = excluded.mtime_ns,
@@ -690,7 +994,12 @@ def save_cached_session_totals(
                 total_cached = excluded.total_cached,
                 compaction_count = excluded.compaction_count,
                 tail_hash = excluded.tail_hash,
-                inode = excluded.inode
+                inode = excluded.inode,
+                input_cost_usd = excluded.input_cost_usd,
+                uncached_input_cost_usd = excluded.uncached_input_cost_usd,
+                turn_count = excluded.turn_count,
+                cold_skip_pending = excluded.cold_skip_pending,
+                totals_version = excluded.totals_version
             """,
             (
                 conversation_id,
@@ -704,6 +1013,11 @@ def save_cached_session_totals(
                 int(totals["compaction_count"]),
                 str(tail_hash),
                 int(inode),
+                float(totals.get("input_cost_usd") or 0.0),
+                float(totals.get("uncached_input_cost_usd") or 0.0),
+                int(totals.get("turn_count") or 0),
+                1 if totals.get("cold_skip_pending") else 0,
+                SESSION_TOTALS_VERSION,
             ),
         )
         conn.commit()
@@ -740,6 +1054,14 @@ def get_learned_insights(db_path: Path | None = None) -> dict[str, Any]:
             GROUP BY model
             """
         ).fetchall()
+        rollup_7d_rows = conn.execute(
+            """
+            SELECT model, COUNT(*), SUM(input_tokens), SUM(cache_read_tokens), SUM(COALESCE(output_tokens, 0))
+            FROM turn_telemetry
+            WHERE created_at >= datetime('now', '-7 days')
+            GROUP BY model
+            """
+        ).fetchall()
         rollup_24h_rows = conn.execute(
             """
             SELECT model, COUNT(*), SUM(input_tokens), SUM(cache_read_tokens), SUM(COALESCE(output_tokens, 0))
@@ -750,6 +1072,9 @@ def get_learned_insights(db_path: Path | None = None) -> dict[str, Any]:
         ).fetchall()
         blocks_all = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(est_tokens_saved), 0) FROM guardrail_blocks"
+        ).fetchone()
+        blocks_7d = conn.execute(
+            "SELECT COUNT(*), COALESCE(SUM(est_tokens_saved), 0) FROM guardrail_blocks WHERE created_at >= datetime('now', '-7 days')"
         ).fetchone()
         blocks_24h = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(est_tokens_saved), 0) FROM guardrail_blocks WHERE created_at >= datetime('now', '-1 day')"
@@ -783,6 +1108,11 @@ def get_learned_insights(db_path: Path | None = None) -> dict[str, Any]:
             **_compute_rollup(rollup_all_rows),
             "blocks": int(blocks_all[0] or 0) if blocks_all else 0,
             "tokens_blocked": int(blocks_all[1] or 0) if blocks_all else 0,
+        },
+        "last_7d": {
+            **_compute_rollup(rollup_7d_rows),
+            "blocks": int(blocks_7d[0] or 0) if blocks_7d else 0,
+            "tokens_blocked": int(blocks_7d[1] or 0) if blocks_7d else 0,
         },
         "last_24h": {
             **_compute_rollup(rollup_24h_rows),
@@ -948,12 +1278,12 @@ def get_daily_trends(days: int = 7, db_path: Path | None = None) -> list[dict[st
                 SUM(cache_read_tokens) AS cache_read_tokens,
                 ROUND(AVG(cache_hit_pct), 1) AS avg_cache_hit_pct
             FROM turn_telemetry
-            WHERE created_at >= datetime('now', ?)
+            WHERE created_at >= date('now', ?)
             GROUP BY day
             ORDER BY day DESC
             LIMIT ?
             """,
-            (f"-{max(1, int(days))} days", max(1, int(days))),
+            (f"-{max(0, int(days) - 1)} days", max(1, int(days))),
         ).fetchall()
     return [
         {
@@ -966,3 +1296,324 @@ def get_daily_trends(days: int = 7, db_path: Path | None = None) -> list[dict[st
         }
         for day, turns, total_tok, uncached, cached, avg_hit in rows
     ]
+
+
+def _empty_period_summary(start_date: str = "", end_date: str = "") -> dict[str, Any]:
+    return {
+        "start_date": start_date,
+        "end_date": end_date,
+        "sessions": 0,
+        "turns": 0,
+        "total_context_tokens": 0,
+        "uncached_input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "weighted_burn_tokens": 0,
+        "avg_cache_hit_pct": 0.0,
+        "cache_misses": 0,
+        "estimated_cost_usd": 0.0,
+        "cache_savings_usd": 0.0,
+    }
+
+
+def _row_cost_and_savings(
+    model: str,
+    inp: int,
+    cached: int,
+    out: int,
+    stored_cost: float | None,
+    stored_savings: float | None,
+) -> tuple[float, float]:
+    c = float(stored_cost or 0.0)
+    s = float(stored_savings or 0.0)
+    if c <= 0.0 and (inp > 0 or cached > 0 or out > 0):
+        c, s, _ = pc.estimate_turn_cost(model, inp, cached, out, _candidate_antigravity_homes)
+    return c, s
+
+
+def get_weekly_report(days: int = 7, db_path: Path | None = None) -> dict[str, Any]:
+    """Generate a usage report over the last `days` (default 7) with previous-period deltas.
+
+    Aggregates persisted `turn_telemetry` rows (computing estimated cost/savings on the fly for
+    legacy rows recorded before cost_usd/cache_savings_usd columns were added).
+    """
+    window = max(1, min(90, int(days)))
+    with _open_conn(db_path) as conn:
+        bounds = conn.execute(
+            "SELECT substr(datetime('now', ?), 1, 10), substr(datetime('now'), 1, 10)",
+            (f"-{window} days",),
+        ).fetchone()
+        cur_start = str(bounds[0]) if bounds and bounds[0] else ""
+        cur_end = str(bounds[1]) if bounds and bounds[1] else ""
+        prev_bounds = conn.execute(
+            "SELECT substr(datetime('now', ?), 1, 10), substr(datetime('now', ?), 1, 10)",
+            (f"-{window * 2} days", f"-{window} days"),
+        ).fetchone()
+        prev_start = str(prev_bounds[0]) if prev_bounds and prev_bounds[0] else ""
+        prev_end = str(prev_bounds[1]) if prev_bounds and prev_bounds[1] else ""
+
+        cur_rows = conn.execute(
+            """
+            SELECT created_at, conversation_id, model, total_context_tokens, input_tokens,
+                   cache_read_tokens, cache_hit_pct, is_cache_miss, output_tokens,
+                   weighted_burn_tokens, cost_usd, cache_savings_usd
+            FROM turn_telemetry
+            WHERE created_at >= datetime('now', ?)
+            ORDER BY created_at DESC
+            """,
+            (f"-{window} days",),
+        ).fetchall()
+
+        prev_rows = conn.execute(
+            """
+            SELECT conversation_id, model, total_context_tokens, input_tokens,
+                   cache_read_tokens, cache_hit_pct, is_cache_miss, output_tokens,
+                   weighted_burn_tokens, cost_usd, cache_savings_usd
+            FROM turn_telemetry
+            WHERE created_at >= datetime('now', ?) AND created_at < datetime('now', ?)
+            """,
+            (f"-{window * 2} days", f"-{window} days"),
+        ).fetchall()
+
+    cur_summary = _empty_period_summary(cur_start, cur_end)
+    cur_convs: set[str] = set()
+    cur_hit_sum = 0.0
+    daily_map: dict[str, dict[str, Any]] = {}
+    daily_convs: dict[str, set[str]] = {}
+    model_map: dict[str, dict[str, Any]] = {}
+    model_convs: dict[str, set[str]] = {}
+    session_map: dict[str, dict[str, Any]] = {}
+
+    for (
+        created_at, conv_id, model, total_ctx, inp, cached,
+        hit_pct, is_miss, out, wburn, stored_cost, stored_sav,
+    ) in cur_rows:
+        cid = str(conv_id or "")
+        m = str(model or "unknown")
+        day = str(created_at or "")[:10]
+        t_ctx = max(0, int(total_ctx or 0))
+        t_inp = max(0, int(inp or 0))
+        t_cached = max(0, int(cached or 0))
+        t_out = max(0, int(out or 0))
+        t_wburn = max(0, int(wburn or 0))
+        t_hit = float(hit_pct or 0.0)
+        t_miss = 1 if int(is_miss or 0) else 0
+        c_usd, s_usd = _row_cost_and_savings(m, t_inp, t_cached, t_out, stored_cost, stored_sav)
+
+        if cid:
+            cur_convs.add(cid)
+        cur_summary["turns"] += 1
+        cur_summary["total_context_tokens"] += t_ctx
+        cur_summary["uncached_input_tokens"] += t_inp
+        cur_summary["cache_read_tokens"] += t_cached
+        cur_summary["output_tokens"] += t_out
+        cur_summary["weighted_burn_tokens"] += t_wburn
+        cur_summary["cache_misses"] += t_miss
+        cur_summary["estimated_cost_usd"] += c_usd
+        cur_summary["cache_savings_usd"] += s_usd
+        cur_hit_sum += t_hit
+
+        if day:
+            d_rec = daily_map.setdefault(
+                day,
+                {
+                    "date": day,
+                    "turns": 0,
+                    "sessions": 0,
+                    "total_tokens": 0,
+                    "uncached_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "avg_cache_hit_pct": 0.0,
+                    "_hit_sum": 0.0,
+                    "estimated_cost_usd": 0.0,
+                    "cache_savings_usd": 0.0,
+                },
+            )
+            d_rec["turns"] += 1
+            d_rec["total_tokens"] += t_ctx
+            d_rec["uncached_tokens"] += t_inp
+            d_rec["cache_read_tokens"] += t_cached
+            d_rec["_hit_sum"] += t_hit
+            d_rec["estimated_cost_usd"] += c_usd
+            d_rec["cache_savings_usd"] += s_usd
+            if cid:
+                daily_convs.setdefault(day, set()).add(cid)
+
+        m_rec = model_map.setdefault(
+            m,
+            {
+                "model": m,
+                "turns": 0,
+                "sessions": 0,
+                "avg_cache_hit_pct": 0.0,
+                "_hit_sum": 0.0,
+                "cache_misses": 0,
+                "estimated_cost_usd": 0.0,
+                "cache_savings_usd": 0.0,
+            },
+        )
+        m_rec["turns"] += 1
+        m_rec["_hit_sum"] += t_hit
+        m_rec["cache_misses"] += t_miss
+        m_rec["estimated_cost_usd"] += c_usd
+        m_rec["cache_savings_usd"] += s_usd
+        if cid:
+            model_convs.setdefault(m, set()).add(cid)
+
+        if cid:
+            s_rec = session_map.setdefault(
+                cid,
+                {
+                    "conversation_id": cid,
+                    "turns": 0,
+                    "max_context_tokens": 0,
+                    "avg_cache_hit_pct": 0.0,
+                    "_hit_sum": 0.0,
+                    "estimated_cost_usd": 0.0,
+                    "cache_savings_usd": 0.0,
+                    "last_active": str(created_at or ""),
+                },
+            )
+            s_rec["turns"] += 1
+            s_rec["max_context_tokens"] = max(s_rec["max_context_tokens"], t_ctx)
+            s_rec["_hit_sum"] += t_hit
+            s_rec["estimated_cost_usd"] += c_usd
+            s_rec["cache_savings_usd"] += s_usd
+            if str(created_at or "") > s_rec["last_active"]:
+                s_rec["last_active"] = str(created_at or "")
+
+    cur_summary["sessions"] = len(cur_convs)
+    if cur_summary["turns"] > 0:
+        cur_summary["avg_cache_hit_pct"] = round(cur_hit_sum / cur_summary["turns"], 1)
+    cur_summary["estimated_cost_usd"] = round(cur_summary["estimated_cost_usd"], 4)
+    cur_summary["cache_savings_usd"] = round(cur_summary["cache_savings_usd"], 4)
+
+    prev_summary = _empty_period_summary(prev_start, prev_end)
+    prev_convs: set[str] = set()
+    prev_hit_sum = 0.0
+    for (
+        conv_id, model, total_ctx, inp, cached,
+        hit_pct, is_miss, out, wburn, stored_cost, stored_sav,
+    ) in prev_rows:
+        cid = str(conv_id or "")
+        m = str(model or "unknown")
+        t_inp = max(0, int(inp or 0))
+        t_cached = max(0, int(cached or 0))
+        t_out = max(0, int(out or 0))
+        c_usd, s_usd = _row_cost_and_savings(m, t_inp, t_cached, t_out, stored_cost, stored_sav)
+        if cid:
+            prev_convs.add(cid)
+        prev_summary["turns"] += 1
+        prev_summary["total_context_tokens"] += max(0, int(total_ctx or 0))
+        prev_summary["uncached_input_tokens"] += t_inp
+        prev_summary["cache_read_tokens"] += t_cached
+        prev_summary["output_tokens"] += t_out
+        prev_summary["weighted_burn_tokens"] += max(0, int(wburn or 0))
+        prev_summary["cache_misses"] += 1 if int(is_miss or 0) else 0
+        prev_summary["estimated_cost_usd"] += c_usd
+        prev_summary["cache_savings_usd"] += s_usd
+        prev_hit_sum += float(hit_pct or 0.0)
+
+    prev_summary["sessions"] = len(prev_convs)
+    if prev_summary["turns"] > 0:
+        prev_summary["avg_cache_hit_pct"] = round(prev_hit_sum / prev_summary["turns"], 1)
+    prev_summary["estimated_cost_usd"] = round(prev_summary["estimated_cost_usd"], 4)
+    prev_summary["cache_savings_usd"] = round(prev_summary["cache_savings_usd"], 4)
+
+    daily_breakdown = []
+    for day in sorted(daily_map.keys(), reverse=True):
+        d = daily_map[day]
+        n = max(1, d["turns"])
+        daily_breakdown.append({
+            "date": d["date"],
+            "turns": d["turns"],
+            "sessions": len(daily_convs.get(day, set())),
+            "total_tokens": d["total_tokens"],
+            "uncached_tokens": d["uncached_tokens"],
+            "cache_read_tokens": d["cache_read_tokens"],
+            "avg_cache_hit_pct": round(d["_hit_sum"] / n, 1),
+            "estimated_cost_usd": round(d["estimated_cost_usd"], 4),
+            "cache_savings_usd": round(d["cache_savings_usd"], 4),
+        })
+
+    by_model = []
+    for m, rec in model_map.items():
+        n = max(1, rec["turns"])
+        by_model.append({
+            "model": m,
+            "turns": rec["turns"],
+            "sessions": len(model_convs.get(m, set())),
+            "avg_cache_hit_pct": round(rec["_hit_sum"] / n, 1),
+            "cache_misses": rec["cache_misses"],
+            "estimated_cost_usd": round(rec["estimated_cost_usd"], 4),
+            "cache_savings_usd": round(rec["cache_savings_usd"], 4),
+        })
+    by_model.sort(key=lambda r: (-r["turns"], r["model"]))
+
+    top_sessions = []
+    for cid, rec in session_map.items():
+        n = max(1, rec["turns"])
+        top_sessions.append({
+            "conversation_id": cid,
+            "turns": rec["turns"],
+            "max_context_tokens": rec["max_context_tokens"],
+            "avg_cache_hit_pct": round(rec["_hit_sum"] / n, 1),
+            "estimated_cost_usd": round(rec["estimated_cost_usd"], 4),
+            "cache_savings_usd": round(rec["cache_savings_usd"], 4),
+            "last_active": rec["last_active"],
+        })
+    top_sessions.sort(key=lambda r: (-r["estimated_cost_usd"], -r["max_context_tokens"]))
+    top_sessions = top_sessions[:5]
+
+    turns_delta = cur_summary["turns"] - prev_summary["turns"]
+    turns_pct = (
+        round((turns_delta / prev_summary["turns"]) * 100.0, 1)
+        if prev_summary["turns"] > 0
+        else None
+    )
+    deltas = {
+        "sessions_delta": cur_summary["sessions"] - prev_summary["sessions"],
+        "turns_delta": turns_delta,
+        "turns_pct_change": turns_pct,
+        "cost_delta_usd": round(cur_summary["estimated_cost_usd"] - prev_summary["estimated_cost_usd"], 4),
+        "cache_hit_delta_pct": round(cur_summary["avg_cache_hit_pct"] - prev_summary["avg_cache_hit_pct"], 1),
+    }
+
+    md_lines = [
+        f"## AGY Scope {window}-Day Usage Report ({cur_start} to {cur_end})",
+        "",
+        f"- **Sessions:** {cur_summary['sessions']} ({deltas['sessions_delta']:+d} vs prior {window}d)",
+        f"- **Turns:** {cur_summary['turns']} ({deltas['turns_delta']:+d} vs prior {window}d)",
+        f"- **Avg Cache Hit:** {cur_summary['avg_cache_hit_pct']:.1f}% ({deltas['cache_hit_delta_pct']:+.1f} pts vs prior {window}d)",
+        f"- **Estimated Cost:** ${cur_summary['estimated_cost_usd']:.4f} ({deltas['cost_delta_usd']:+.4f} vs prior {window}d)",
+        f"- **Cache Savings:** ${cur_summary['cache_savings_usd']:.4f}",
+        f"- **Cache Misses:** {cur_summary['cache_misses']}",
+    ]
+    if by_model:
+        md_lines.append("")
+        md_lines.append("### By Model")
+        for m in by_model[:6]:
+            md_lines.append(
+                f"- `{m['model']}`: {m['turns']} turns across {m['sessions']} session(s) · "
+                f"{m['avg_cache_hit_pct']:.1f}% cache hit · ${m['estimated_cost_usd']:.4f} "
+                f"(saved ${m['cache_savings_usd']:.4f})"
+            )
+    if daily_breakdown:
+        md_lines.append("")
+        md_lines.append("### Daily Breakdown")
+        for d in daily_breakdown:
+            md_lines.append(
+                f"- {d['date']}: {d['turns']} turns ({d['sessions']} sessions) · "
+                f"{d['avg_cache_hit_pct']:.1f}% cache · ${d['estimated_cost_usd']:.4f}"
+            )
+
+    return {
+        "window_days": window,
+        "current_period": cur_summary,
+        "previous_period": prev_summary,
+        "deltas": deltas,
+        "daily_breakdown": daily_breakdown,
+        "by_model": by_model,
+        "top_sessions": top_sessions,
+        "markdown": "\n".join(md_lines),
+    }

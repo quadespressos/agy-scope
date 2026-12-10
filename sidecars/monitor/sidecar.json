@@ -1,0 +1,20 @@
+{
+  "args": [
+    "scripts/sidecar_server.py"
+  ],
+  "command": "python3",
+  "description": "Auto-follow AGY Scope context, cache-TTL, and swarm monitor",
+  "display_name": "AGY Scope",
+  "has_web_ui": true,
+  "restart_policy": "always",
+  "ui_config": {
+    "display_name": "AGY Scope",
+    "views": [
+      {
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/ui.html",
+        "title": "AGY Scope"
+      }
+    ]
+  }
+}

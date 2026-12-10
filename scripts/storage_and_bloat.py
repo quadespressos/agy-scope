@@ -3,12 +3,72 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any, Callable
 
 
 ALWAYS_ON_RULES_BUDGET_TOKENS = 20_000
 ALWAYS_ON_RULES_DEMOTION_WARN_TOKENS = 16_000
+RULES_FILE_READ_CAP_BYTES = 256 * 1024
+MCP_CONFIG_READ_CAP_BYTES = 1024 * 1024
+
+
+def _gemini_base_dir() -> Path:
+    """Resolve the .gemini root respecting GEMINI_HOME / ANTIGRAVITY_HOME env vars."""
+    gem = os.environ.get("GEMINI_HOME")
+    if gem:
+        return Path(os.path.expanduser(gem))
+    ag = os.environ.get("ANTIGRAVITY_HOME")
+    if ag:
+        ag_p = Path(os.path.expanduser(ag))
+        if ag_p.name in ("antigravity", "antigravity-insiders"):
+            return ag_p.parent
+        return ag_p
+    return Path.home() / ".gemini"
+
+
+def _safe_workspace_dir(workspace_path: Any) -> Path | None:
+    """Accept a caller-supplied workspace only if it is an existing, non-symlink directory."""
+    if not workspace_path:
+        return None
+    try:
+        raw = os.fspath(workspace_path)
+    except TypeError:
+        return None
+    if not isinstance(raw, str) or "\x00" in raw:
+        return None
+    try:
+        ws = Path(raw).expanduser()
+        if ws.is_symlink() or not ws.is_dir():
+            return None
+        return ws.resolve()
+    except (OSError, ValueError):
+        return None
+
+
+def _contained_file(p: Path, root: Path) -> bool:
+    """True if p is a regular non-symlink file whose real path stays inside root."""
+    try:
+        if p.is_symlink() or not p.is_file():
+            return False
+        return p.resolve().is_relative_to(root)
+    except (OSError, ValueError):
+        return False
+
+
+def _read_capped_chars(p: Path, cap_bytes: int = RULES_FILE_READ_CAP_BYTES) -> tuple[int, bool]:
+    """Return (estimated_chars, truncated) reading at most cap_bytes; scales by file size beyond the cap."""
+    try:
+        st_size = p.stat().st_size
+        with p.open("rb") as fh:
+            data = fh.read(cap_bytes)
+    except OSError:
+        return 0, False
+    chars = len(data.decode("utf-8", errors="replace"))
+    if st_size > len(data) and data:
+        return int(chars * (st_size / len(data))), True
+    return chars, False
 
 
 def audit_rule_bloat(
@@ -17,17 +77,19 @@ def audit_rule_bloat(
     include_plugins: bool = True,
 ) -> dict[str, Any]:
     """Measure always-on rule footprint against Antigravity's 20,000-token auto-demotion budget."""
-    user_ws_candidates: list[Path] = [Path.home() / ".gemini" / "GEMINI.md"]
-    if workspace_path:
-        ws = Path(workspace_path)
-        user_ws_candidates.extend([ws / "GEMINI.md", ws / "AGENTS.md"])
+    gemini_base = _gemini_base_dir()
+    user_ws_candidates: list[Path] = [gemini_base / "GEMINI.md"]
+    ws = _safe_workspace_dir(workspace_path)
+    if ws is not None:
+        ws_files = [ws / "GEMINI.md", ws / "AGENTS.md"]
         rules_dir = ws / ".agents" / "rules"
-        if rules_dir.is_dir():
-            user_ws_candidates.extend(sorted(rules_dir.glob("*.md")))
+        if not rules_dir.is_symlink() and rules_dir.is_dir():
+            ws_files.extend(sorted(rules_dir.glob("*.md"))[:200])
+        user_ws_candidates.extend(f for f in ws_files if _contained_file(f, ws))
 
     plugin_candidates: list[Path] = []
     if include_plugins:
-        plugins_dir = Path.home() / ".gemini" / "config" / "plugins"
+        plugins_dir = gemini_base / "config" / "plugins"
         if plugins_dir.is_dir():
             plugin_candidates.extend(sorted(plugins_dir.glob("*/rules/*.md")))
 
@@ -36,6 +98,7 @@ def audit_rule_bloat(
     total_chars = 0
     user_ws_chars = 0
     plugin_chars = 0
+    any_read_truncated = False
 
     for source, group in (("user_workspace", user_ws_candidates), ("plugin", plugin_candidates)):
         for p in group:
@@ -45,10 +108,8 @@ def audit_rule_bloat(
             if rp in seen:
                 continue
             seen.add(rp)
-            try:
-                size = len(p.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
-                size = 0
+            size, read_truncated = _read_capped_chars(p)
+            any_read_truncated = any_read_truncated or read_truncated
             total_chars += size
             if source == "plugin":
                 plugin_chars += size
@@ -77,7 +138,9 @@ def audit_rule_bloat(
         "demotion_risk": demotion_risk,
         "exceeds_budget": exceeds_budget,
         "largest_file": largest_file,
+        "file_count": len(files),
         "files": files,
+        "read_truncated": any_read_truncated,
         "is_bloated": user_ws_chars > 3000 or demotion_risk,
         "is_critical_bloat": total_chars > 24000 or exceeds_budget,
     }
@@ -91,12 +154,14 @@ def audit_tool_bloat(
     candidates: list[Path] = []
     for base in homes_fn():
         candidates.append(base / "mcp_config.json")
-    plugins_dir = Path.home() / ".gemini" / "config" / "plugins"
+    plugins_dir = _gemini_base_dir() / "config" / "plugins"
     if plugins_dir.is_dir():
         candidates.extend(sorted(plugins_dir.glob("*/mcp_config.json")))
-    if workspace_path:
-        ws = Path(workspace_path)
-        candidates.extend([ws / ".gemini" / "mcp_config.json", ws / ".mcp.json"])
+    ws = _safe_workspace_dir(workspace_path)
+    if ws is not None:
+        candidates.extend(
+            f for f in (ws / ".gemini" / "mcp_config.json", ws / ".mcp.json") if _contained_file(f, ws)
+        )
 
     seen: set[Path] = set()
     servers: set[str] = set()
@@ -110,6 +175,8 @@ def audit_tool_bloat(
             continue
         seen.add(rp)
         try:
+            if p.stat().st_size > MCP_CONFIG_READ_CAP_BYTES:
+                continue
             raw = p.read_text(encoding="utf-8", errors="replace")
             total_chars += len(raw)
             data = json.loads(raw)
@@ -183,8 +250,11 @@ def find_idle_mcp_servers(
         if len(used) >= len(servers):
             break
         try:
-            with tp.open("r", encoding="utf-8", errors="replace") as fh:
-                chunk = fh.read(max_bytes_per_file)
+            with tp.open("rb") as fh:
+                fh.seek(0, 2)
+                size = fh.tell()
+                fh.seek(max(0, size - max_bytes_per_file))
+                chunk = fh.read(max_bytes_per_file).decode("utf-8", errors="replace")
         except OSError:
             continue
         for srv in servers:
@@ -195,36 +265,80 @@ def find_idle_mcp_servers(
     return sorted(s for s in servers if s not in used)
 
 
-def _dir_size_and_count(root: Path, max_entries: int = 2000) -> tuple[int, int, list[dict[str, Any]]]:
-    """Return (total_bytes, item_count, top_children) safely bounded for fast local inspection."""
-    if not root.is_dir():
-        return 0, 0, []
+def _dir_size_and_count(
+    root: Path,
+    max_entries: int = 200_000,
+    *,
+    per_dir_cap: int = 5_000,
+    include_truncated: bool = False,
+) -> tuple[Any, ...]:
+    """Return (total_bytes, item_count, top_children[, truncated]) safely bounded per directory.
+
+    Files are enumerated (cheap, via scandir d_type) up to ``max_entries``; only the first
+    ``per_dir_cap`` files of each top-level child are stat()ed and the rest are extrapolated
+    from that sample's average size. ``truncated`` is True only when enumeration stopped early,
+    i.e. the counts themselves are incomplete. Symlinks are never followed.
+    """
+    if root.is_symlink() or not root.is_dir():
+        return (0, 0, [], False) if include_truncated else (0, 0, [])
     total = 0
     count = 0
+    truncated = False
     children: list[tuple[int, str]] = []
     try:
-        for child in root.iterdir():
-            csize = 0
-            try:
-                if child.is_file():
-                    csize = child.stat().st_size
-                    count += 1
-                elif child.is_dir():
-                    for sub in child.rglob("*"):
-                        if count >= max_entries:
-                            break
-                        if sub.is_file():
-                            csize += sub.stat().st_size
-                            count += 1
-            except OSError:
-                continue
-            total += csize
-            children.append((csize, child.name))
+        with os.scandir(root) as top_it:
+            top_entries = list(top_it)
     except OSError:
-        return total, count, []
+        return (0, 0, [], False) if include_truncated else (0, 0, [])
+    for entry in top_entries:
+        if count >= max_entries:
+            truncated = True
+            break
+        csize = 0
+        try:
+            if entry.is_file(follow_symlinks=False):
+                csize = entry.stat(follow_symlinks=False).st_size
+                count += 1
+            elif entry.is_dir(follow_symlinks=False):
+                sampled_bytes = 0
+                sampled = 0
+                unsampled = 0
+                stack = [entry.path]
+                while stack:
+                    if count >= max_entries:
+                        truncated = True
+                        break
+                    try:
+                        it = os.scandir(stack.pop())
+                    except OSError:
+                        continue
+                    with it:
+                        for sub in it:
+                            if count >= max_entries:
+                                truncated = True
+                                break
+                            try:
+                                if sub.is_dir(follow_symlinks=False):
+                                    stack.append(sub.path)
+                                elif sub.is_file(follow_symlinks=False):
+                                    count += 1
+                                    if sampled < per_dir_cap:
+                                        sampled_bytes += sub.stat(follow_symlinks=False).st_size
+                                        sampled += 1
+                                    else:
+                                        unsampled += 1
+                            except OSError:
+                                continue
+                csize = sampled_bytes
+                if unsampled and sampled:
+                    csize += int(unsampled * (sampled_bytes / sampled))
+        except OSError:
+            continue
+        total += csize
+        children.append((csize, entry.name))
     children.sort(key=lambda x: x[0], reverse=True)
     top = [{"name": name, "mb": round(sz / (1024 * 1024), 2)} for sz, name in children[:3] if sz > 0]
-    return total, count, top
+    return (total, count, top, truncated) if include_truncated else (total, count, top)
 
 
 def inspect_storage_bloat(homes_fn: Callable[[], list[Path]]) -> dict[str, Any]:
@@ -235,17 +349,20 @@ def inspect_storage_bloat(homes_fn: Callable[[], list[Path]]) -> dict[str, Any]:
             root = cand
             break
     if root is None:
-        return {"found": False, "total_mb": 0.0, "areas": []}
+        return {"found": False, "total_mb": 0.0, "areas": [], "truncated": False}
 
     areas: list[dict[str, Any]] = []
     total_bytes = 0
+    any_truncated = False
     for name in ("brain", "browser_recordings", "conversations"):
-        sz, cnt, top = _dir_size_and_count(root / name)
+        sz, cnt, top, trunc = _dir_size_and_count(root / name, include_truncated=True)
         total_bytes += sz
-        areas.append({"name": name, "mb": round(sz / (1024 * 1024), 2), "files": cnt, "top": top})
+        any_truncated = any_truncated or trunc
+        areas.append({"name": name, "mb": round(sz / (1024 * 1024), 2), "files": cnt, "top": top, "truncated": trunc})
     return {
         "found": True,
         "root": str(root),
         "total_mb": round(total_bytes / (1024 * 1024), 2),
         "areas": areas,
+        "truncated": any_truncated,
     }

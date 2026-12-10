@@ -35,6 +35,59 @@ def _check_node_version() -> tuple[str, str]:
         return "warn", f"Could not inspect node version: {exc}"
 
 
+def _check_hooks_health(plugin_root: Path | None = None) -> tuple[str, str]:
+    root = plugin_root or Path(__file__).resolve().parent.parent
+    hooks_path = root / "hooks.json"
+    if not hooks_path.is_file():
+        return "fail", f"Missing {hooks_path}"
+    try:
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return "fail", f"Invalid hooks.json: {exc}"
+    valid_events = {"SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"}
+    if not isinstance(data, dict) or not data:
+        return "fail", "hooks.json must be a non-empty object"
+    hook_count = 0
+    for ns, events in data.items():
+        if not isinstance(events, dict):
+            return "fail", f"hooks.json[{ns!r}] must be an object"
+        for ev, entries in events.items():
+            if ev not in valid_events:
+                return "warn", f"Unknown hook event {ev!r} in hooks.json"
+            if not isinstance(entries, list) or not entries:
+                return "fail", f"hooks.json[{ns!r}][{ev!r}] must be a non-empty list"
+            for item in entries:
+                if isinstance(item, dict) and "hooks" in item:
+                    sub_hooks = item.get("hooks")
+                    if not isinstance(sub_hooks, list):
+                        return "fail", f"hooks.json[{ns!r}][{ev!r}].hooks must be a list"
+                else:
+                    sub_hooks = [item]
+                for h in sub_hooks:
+                    if not isinstance(h, dict) or not h.get("command"):
+                        return "fail", f"Missing command in {ev} hook entry"
+                    hook_count += 1
+    runner = root / "scripts" / "hook_runner.py"
+    if not runner.is_file():
+        return "fail", f"Missing hook runner script: {runner}"
+    return "ok", f"hooks.json valid ({hook_count} hook entries across {len(data)} namespace)"
+
+
+def _check_python_launcher() -> tuple[str, str]:
+    """hooks.json / mcp_config.json / sidecar.json launch `python3`; Windows installs often only ship `python`/`py`."""
+    names = ("python3", "python", "py") if os.name == "nt" else ("python3",)
+    found = {n: shutil.which(n) for n in names}
+    if found.get("python3"):
+        return "ok", f"python3 on PATH ({found['python3']})"
+    alt = [f"{n} ({p})" for n, p in found.items() if p]
+    if alt:
+        return "warn", (
+            "python3 not on PATH but plugin configs launch `python3`; found " + ", ".join(alt)
+            + ". Add a python3 alias/shim or edit the configs' command."
+        )
+    return "fail", "python3 not found on PATH; hooks, MCP server and sidecar launch `python3`."
+
+
 def run_doctor(workspace: str | None = None) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
 
@@ -45,9 +98,17 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
         "detail": f"Python {platform.python_version()} ({sys.executable})"
         + ("" if py_ok else " — Python 3.10+ required"),
     })
+    launcher_status, launcher_detail = _check_python_launcher()
+    checks.append({"name": "python_launcher", "status": launcher_status, "detail": launcher_detail})
 
     # Config files
-    for fname in ("plugin.json", "mcp_config.json", "hooks.json"):
+    for fname in (
+        "plugin.json",
+        "mcp_config.json",
+        "hooks.json",
+        "gemini-extension.json",
+        "sidecars/monitor/sidecar.json",
+    ):
         fpath = PLUGIN_ROOT / fname
         try:
             json.loads(fpath.read_text(encoding="utf-8"))
@@ -57,16 +118,23 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
 
     # UI asset
     ui_path = PLUGIN_ROOT / "ui" / "viewer.html"
+    try:
+        ui_stat = ui_path.stat() if ui_path.is_file() else None
+    except OSError:
+        ui_stat = None
     checks.append({
         "name": "ui_viewer",
-        "status": "ok" if ui_path.is_file() else "fail",
-        "detail": f"{ui_path} ({ui_path.stat().st_size:,} bytes)" if ui_path.is_file() else f"Missing {ui_path}",
+        "status": "ok" if ui_stat is not None else "fail",
+        "detail": f"{ui_path} ({ui_stat.st_size:,} bytes)" if ui_stat is not None else f"Missing {ui_path}",
     })
 
     # Antigravity homes & active transcript discovery
     homes = [h for h in tm.candidate_antigravity_homes() if h.is_dir()]
     if homes:
-        recent = tm.list_recent_conversations(limit=1)
+        try:
+            recent = tm.list_recent_conversations(limit=1)
+        except Exception:
+            recent = []
         freshest = recent[0].get("transcript_path") or recent[0].get("conversation_id") if recent else None
         detail = f"{len(homes)} home(s): {', '.join(str(h) for h in homes[:3])}"
         if freshest:
@@ -84,14 +152,58 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
         rb = tm.audit_rule_bloat(workspace)
         est = int(rb.get("est_tokens") or 0)
         budget = int(rb.get("budget_tokens") or 20000)
+        file_count = rb.get("file_count", len(rb.get("files", [])))
         status = "warn" if rb.get("exceeds_budget") else "ok"
         checks.append({
             "name": "rule_bloat",
             "status": status,
-            "detail": f"~{est:,} tokens across {rb.get('file_count', 0)} always-on rule file(s) (budget {budget:,})",
+            "detail": f"~{est:,} tokens across {file_count} always-on rule file(s) (budget {budget:,})",
         })
     except Exception as exc:
         checks.append({"name": "rule_bloat", "status": "warn", "detail": f"Could not audit rules: {exc}"})
+
+    # Legacy plugin coexistence check
+    legacy_dir = Path.home() / ".gemini" / "config" / "plugins" / "antigravity-context-guard"
+    if legacy_dir.exists():
+        checks.append({
+            "name": "legacy_plugin",
+            "status": "warn",
+            "detail": (
+                f"Legacy plugin found at {legacy_dir}. Disable it in Customizations -> Installed "
+                f"or remove {legacy_dir} so duplicate lifecycle hooks do not fire."
+            ),
+        })
+    else:
+        checks.append({
+            "name": "legacy_plugin",
+            "status": "ok",
+            "detail": "No conflicting legacy antigravity-context-guard plugin detected",
+        })
+
+    # Hooks kill-switch check
+    env_disabled = os.environ.get("AGY_HOOKS_DISABLED") == "1"
+    kill_files = [str(h / "hooks_disabled") for h in homes if (h / "hooks_disabled").exists()]
+    if env_disabled or kill_files:
+        reasons: list[str] = []
+        if env_disabled:
+            reasons.append("AGY_HOOKS_DISABLED=1")
+        if kill_files:
+            reasons.append(f"kill-switch file(s): {', '.join(kill_files)}")
+        checks.append({
+            "name": "hooks_kill_switch",
+            "status": "warn",
+            "detail": f"All AGY Scope hooks are currently disabled ({'; '.join(reasons)}).",
+        })
+    else:
+        checks.append({
+            "name": "hooks_kill_switch",
+            "status": "ok",
+            "detail": "Hooks active (no AGY_HOOKS_DISABLED or hooks_disabled kill-switch detected)",
+        })
+
+    # Hooks health lint
+    h_status, h_detail = _check_hooks_health()
+    checks.append({"name": "hooks_health", "status": h_status, "detail": h_detail})
 
     # Optional Node check for titlebar companion
     n_status, n_detail = _check_node_version()

@@ -14,3 +14,12 @@ venv/
 Thumbs.db
 .env
 .env.*
+# Private maintainer notes (never published)
+ANTIGRAVITY_MARKET_NOTES.md
+ANTIGRAVITY_PLUGINS_50_PLUS_STARS.md
+NON_COMMODITY_BUSINESSES.md
+antigravity_plugins_tracker.csv
+# Packaging build outputs
+build/
+dist/
+*.egg-info/

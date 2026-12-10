@@ -10,6 +10,8 @@ from pathlib import Path
 from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _isolated_env  # noqa: E402,F401  (isolates HOME/ANTIGRAVITY_HOME before importing scripts)
 sys.path.insert(0, str(PLUGIN_ROOT / "scripts"))
 
 import hook_runner  # noqa: E402
@@ -38,8 +40,7 @@ class HooksContract(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ledger = Path(td) / "ledger.json"
             ledger.write_text(json.dumps({"sub-dead-1": time.time()}))
-            env = dict(os.environ)
-            env["HOME"] = td
+            env = _isolated_env.isolated_env(td)
             code = (
                 "import sys,json;sys.path.insert(0,'scripts');"
                 "import transcript_metrics as tm, hook_runner as h;"
@@ -58,7 +59,7 @@ class HooksContract(unittest.TestCase):
     def test_subprocess_empty_payload(self):
         p = subprocess.run(
             [sys.executable, "scripts/hook_runner.py", "PreToolUse"], cwd=PLUGIN_ROOT,
-            capture_output=True, text=True, input="{}", timeout=20,
+            env=_isolated_env.isolated_env(), capture_output=True, text=True, input="{}", timeout=20,
         )
         self.assertEqual(p.returncode, 0)
         self.assertNotEqual(json.loads(p.stdout.strip() or "{}").get("decision"), "allow")

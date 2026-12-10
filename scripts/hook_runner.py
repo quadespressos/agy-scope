@@ -13,6 +13,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -21,16 +22,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pane_state as ps  # noqa: E402
 import server_stamp as ss  # noqa: E402
 import storage_and_bloat as sb
+import subagent_ledger as sl  # noqa: E402
 import telemetry_learner as tl  # noqa: E402
 import transcript_metrics as tm  # noqa: E402
 
+# Long-running servers/watchers that should run with IsDaemon=true. `vite` alone (or `vite dev/serve/preview`,
+# `npx vite --port 3000`) is a server; `vite build` / `vite optimize` are one-shot. `go run` is omitted because
+# most `go run` invocations are one-shot programs.
 _DAEMON_CMD_RE = re.compile(
-    r"\b(npm\s+run\s+dev|pnpm\s+dev|yarn\s+dev|bun\s+(?:run\s+)?dev|"
-    r"next\s+dev|vite(?:\s|$)|astro\s+dev|nuxt\s+dev|turbo\s+dev|"
+    r"\b(npm\s+run\s+dev|pnpm\s+(?:run\s+)?dev|yarn\s+(?:run\s+)?dev|bun\s+(?:run\s+)?dev|"
+    r"next\s+dev|(?<![\w.@/-])(?<!install\s)(?<!add\s)vite(?![\w.-])(?!\s+(?:build|optimize)\b)|"
+    r"astro\s+dev|nuxt\s+dev|turbo\s+dev|"
     r"uvicorn\b|gunicorn\b|fastapi\s+dev|flask\s+run|python3?\s+-m\s+http\.server|"
-    r"nodemon\b|cargo\s+watch|go\s+run\b|redis-server\b|supabase\s+start|"
-    r"docker(?:\s+compose|-compose)\s+up|ngrok\b|cloudflared\b|"
-    r"tail\s+-f|(?:webpack|tsc|pytest|vitest|jest)\b.*--watch)\b",
+    r"nodemon\b|cargo\s+watch|redis-server\b|supabase\s+start|"
+    r"docker(?:\s+compose|-compose)\s+up(?![^|;&]*\s(?:-d|--detach)\b)|ngrok\b|cloudflared\b|"
+    r"tail\s+-[a-zA-Z]*[fF]|(?:webpack|tsc|pytest|vitest|jest)\b.*--watch)",
     re.IGNORECASE,
 )
 
@@ -43,6 +49,19 @@ _EDIT_TOOLS = {
 }
 _READ_TOOLS = {"read_file", "view_file"}
 _PLAN_MODE_TOOLS = {"enter_plan_mode", "exit_plan_mode"}
+# Tool names each handler acts on. hooks.json matchers must list exactly these (tests enforce the sync) so
+# the host never spawns Python for a tool the handler ignores.
+PRE_TOOL_USE_TOOLS = frozenset(_EDIT_TOOLS | _PLAN_MODE_TOOLS | _READ_TOOLS | {"run_command", "invoke_subagent", "swarm"})
+POST_TOOL_USE_TOOLS = frozenset(_EDIT_TOOLS | _PLAN_MODE_TOOLS | _READ_TOOLS | {"run_command", "manage_subagents", "swarm"})
+# Free-text args: only unwrap a JSON string layer, never coerce '123' / 'true' / '{...}' content to non-strings.
+_TEXT_ARG_KEYS = frozenset(
+    {
+        "Content", "content", "CodeContent", "ReplacementContent", "Replacement", "TargetContent",
+        "CommandLine", "command", "Instruction", "Description", "Prompt", "brief", "message", "Message",
+    }
+)
+_LIST_ARG_KEYS = frozenset({"ConversationIds", "ReplacementChunks", "Edits", "Paths"})
+_SLICE_ARG_KEYS = ("ByteOffset", "byteOffset", "Offset", "offset", "Limit", "limit", "MaxBytes", "maxBytes")
 _NOISY_CMD_RE = re.compile(r"\b(pytest|vitest|jest|tsc|npm\s+test|git\s+log)\b", re.IGNORECASE)
 _PIPE_FILTER_RE = re.compile(
     r"\|\s*(?:head|tail|grep|rg|awk|sed|wc|jq)\b|\brg\b|"
@@ -57,70 +76,154 @@ _PRE_INVOCATION_DEDUP_TTL_SEC = 180.0
 _NUM_NORM_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
+def _single_alert_sig(alert: str) -> str:
+    """Normalize volatile counters in a single alert so unchanged advisories don't re-inject every turn."""
+    return _NUM_NORM_RE.sub("#", alert.strip().lower())
+
+
 def _pre_invocation_alert_sig(alerts: list[str]) -> str:
     """Normalize volatile counters in alerts so unchanged advisories don't re-inject every turn."""
-    norm = sorted(_NUM_NORM_RE.sub("#", a.strip().lower()) for a in alerts if a)
+    norm = sorted(_single_alert_sig(a) for a in alerts if a)
     return "|".join(norm)
 
 
-def _should_suppress_repeated_pre_invocation(conv_id: str | None, alerts: list[str]) -> bool:
-    """Suppress identical non-critical PreInvocation injections within TTL to avoid permanent history bloat."""
-    if not conv_id or not alerts:
+def _entry_ts(entry: Any) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        return float(entry.get("ts") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _should_suppress_repeated_pre_invocation(
+    conv_id: str | None,
+    alerts: list[str],
+    *,
+    max_alerts: int | None = None,
+    overflow_out: list[str] | None = None,
+) -> bool:
+    """Deduplicate non-critical PreInvocation alerts per-alert within TTL to avoid permanent history bloat.
+
+    Mutates ``alerts`` in-place to remove alerts that were already emitted within the TTL window,
+    returning True only when no alerts remain to emit. With ``max_alerts`` the survivors are then
+    prioritized and capped (dedup runs first so a capped-out alert is never marked as seen); alerts that
+    did not fit are appended to ``overflow_out``.
+    """
+    if not alerts:
         return False
-    # Always allow urgent/critical compaction/EOF/loop alerts through.
-    if any(a.startswith(("CRITICAL", "URGENT:", "Runaway", "Context rot risk:")) for a in alerts):
+    if not conv_id:
+        if max_alerts is not None:
+            shown = _prioritize_alerts([a for a in alerts if a], max_alerts=max_alerts)
+            if overflow_out is not None:
+                overflow_out.extend(a for a in alerts if a and a not in shown)
+            alerts[:] = shown
         return False
-    sig = _pre_invocation_alert_sig(alerts)
     state_file = _companion_state_dir() / "pre_invocation_dedup.json"
     now = time.time()
-    data: dict[str, Any] = {}
-    try:
-        if state_file.is_file():
-            raw = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(raw, dict):
-                data = raw
-    except Exception:
-        data = {}
-    entry = data.get(str(conv_id))
-    if isinstance(entry, dict) and entry.get("sig") == sig:
-        age = now - float(entry.get("ts") or 0.0)
-        if 0.0 <= age < _PRE_INVOCATION_DEDUP_TTL_SEC:
-            return True
-    data[str(conv_id)] = {"sig": sig, "ts": now}
-    # Bound map size to prevent unbounded growth.
-    if len(data) > 64:
-        oldest = sorted(data.items(), key=lambda kv: float((kv[1] or {}).get("ts") or 0.0))[: len(data) - 64]
-        for k, _ in oldest:
-            data.pop(k, None)
     try:
         state_file.parent.mkdir(parents=True, exist_ok=True)
-        tm._atomic_write_json(state_file, data)
-    except Exception:
+    except OSError:
         pass
-    return False
+    with sl.file_lock(str(state_file) + ".lock"):
+        data: dict[str, Any] = {}
+        try:
+            if state_file.is_file() and not state_file.is_symlink():
+                raw = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(raw, dict):
+                    data = raw
+        except Exception:
+            data = {}
+
+        entry = data.get(str(conv_id))
+        seen_alerts: dict[str, float] = {}
+        prev_seen: dict[str, float] = {}
+        if isinstance(entry, dict) and isinstance(entry.get("alerts"), dict):
+            for k, v in entry["alerts"].items():
+                try:
+                    ts = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if 0.0 <= (now - ts) < _PRE_INVOCATION_DEDUP_TTL_SEC:
+                    seen_alerts[str(k)] = ts
+        prev_seen = dict(seen_alerts)
+
+        kept: list[str] = []
+        for alert in alerts:
+            if not alert:
+                continue
+            # Always allow urgent/critical compaction/EOF/loop alerts and pane-open reminders through.
+            if alert.startswith(("CRITICAL", "URGENT:", "Runaway", "Open AGY Scope:")):
+                kept.append(alert)
+                continue
+            sig = _single_alert_sig(alert)
+            prev_ts = seen_alerts.get(sig)
+            if prev_ts is not None and 0.0 <= (now - prev_ts) < _PRE_INVOCATION_DEDUP_TTL_SEC:
+                continue
+            kept.append(alert)
+            seen_alerts[sig] = now
+
+        if max_alerts is not None:
+            shown = _prioritize_alerts(kept, max_alerts=max_alerts)
+            overflow = [a for a in kept if a not in shown]
+            if overflow_out is not None:
+                overflow_out.extend(overflow)
+            # Only alerts that were actually emitted count as "seen"; capped-out ones stay eligible next turn.
+            for a in overflow:
+                sig = _single_alert_sig(a)
+                if seen_alerts.get(sig) == now:
+                    prev = prev_seen.get(sig)
+                    if prev is None:
+                        seen_alerts.pop(sig, None)
+                    else:
+                        seen_alerts[sig] = prev
+            kept = shown
+        alerts[:] = kept
+        data[str(conv_id)] = {"alerts": seen_alerts, "ts": now}
+        # Bound map size to prevent unbounded growth.
+        if len(data) > 64:
+            oldest = sorted(data.items(), key=lambda kv: _entry_ts(kv[1]))[: len(data) - 64]
+            for k, _ in oldest:
+                data.pop(k, None)
+        try:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            tm._atomic_write_json(state_file, data)
+        except Exception:
+            pass
+    return len(kept) == 0
 
 
-def _check_whole_file_read(tool_name: str, args: dict[str, Any]) -> str | None:
-    """Return a concise reason if read_file/view_file requests an oversized or un-sliced read."""
+def _check_whole_file_read(tool_name: str, args: dict[str, Any], workspace: str | None = None) -> str | None:
+    """Return a concise reason if read_file/view_file requests an oversized or un-sliced read.
+
+    Fails open: a path that cannot be resolved/stat'd (empty, missing, unreadable) is allowed, and any
+    offset/limit-style argument (ByteOffset, Offset, Limit, ...) counts as an already-sliced read.
+    """
     start_line = args.get("StartLine")
     end_line = args.get("EndLine")
     if start_line is None or end_line is None:
+        if any(args.get(k) is not None and args.get(k) != "" and args.get(k) is not False for k in _SLICE_ARG_KEYS):
+            return None
         raw_path = str(
             args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("file_path") or ""
         ).strip()
-        if raw_path:
-            p = Path(os.path.expanduser(raw_path))
-            if p.suffix.lower() in _MEDIA_READ_EXTS:
+        if not raw_path:
+            return None
+        p = Path(os.path.expanduser(raw_path))
+        if not p.is_absolute() and workspace:
+            p = Path(os.path.expanduser(workspace)) / p
+        if p.suffix.lower() in _MEDIA_READ_EXTS:
+            return None
+        try:
+            if not p.is_file():
                 return None
-            if p.is_file():
-                try:
-                    if p.stat().st_size <= 16384:
-                        with p.open("r", encoding="utf-8", errors="replace") as fh:
-                            line_count = sum(1 for _ in zip(range(201), fh))
-                        if line_count <= 200:
-                            return None
-                except OSError:
-                    pass
+            if p.stat().st_size <= 16384:
+                with p.open("r", encoding="utf-8", errors="replace") as fh:
+                    line_count = sum(1 for _ in zip(range(201), fh))
+                if line_count <= 200:
+                    return None
+        except OSError:
+            return None
         return (
             f"Whole-file read: {tool_name} called without StartLine/EndLine on a file >200 lines / >16KB. "
             "Locate targets with rg first and slice reads with StartLine/EndLine (<=200 lines)."
@@ -176,6 +279,8 @@ _CRITICAL_PREFIXES = (
     "Network timeout:",
     "Loop thrash:",
     "Capacity fan-out:",
+    # Fan-out:/Straggler: stay critical (they matter mid-turn while the parent waits); fanout_detectors bounds
+    # both to recent launches so stale history no longer bypasses the invocationNum filter.
     "Fan-out:",
     "Churn:",
     "Idle budget:",
@@ -183,6 +288,9 @@ _CRITICAL_PREFIXES = (
 )
 
 _MAX_PRE_INVOCATION_ALERTS = 6
+_FANOUT_MAX_LINES = 5000
+# Set to 1 to never spawn the background `worker_health.py --refresh` (tests, metered environments).
+_NO_BACKGROUND_REFRESH_ENV = "AGY_SCOPE_NO_BACKGROUND_REFRESH"
 _ALERT_PRIORITY_TIERS: tuple[tuple[str, ...], ...] = (
     ("Open AGY Scope:", "CRITICAL SILENT BLOAT:", "URGENT:"),
     ("Stalled worker:", "Loop thrash:", "Swarm worker thrashing:", "Capacity fan-out:", "Capacity:", "Straggler:"),
@@ -229,18 +337,36 @@ def _read_stdin_json() -> dict[str, Any]:
         return {}
 
 
+_EMIT_LOCK = threading.Lock()
+_EMITTED = [False]
+
+
 def _emit(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
-    sys.stdout.flush()
+    """Write one JSON line; at most once per process so a watchdog fallback never doubles the output."""
+    with _EMIT_LOCK:
+        if _EMITTED[0]:
+            return
+        _EMITTED[0] = True
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
+        sys.stdout.flush()
 
 
 def _resolve_win_wsl_path(p: Path) -> str:
+    resolved = str(p.resolve())
+    if resolved.startswith("/mnt/") and len(resolved) >= 7 and resolved[5].isalpha() and resolved[6] == "/":
+        drive = resolved[5].upper()
+        rest = resolved[6:].replace("/", "\\")
+        return f"{drive}:{rest}"
     distro = os.environ.get("WSL_DISTRO_NAME") or "Ubuntu"
-    return f"\\\\wsl.localhost\\{distro}" + str(p.resolve()).replace("/", "\\")
+    return f"\\\\wsl.localhost\\{distro}" + resolved.replace("/", "\\")
 
 
 def _companion_state_dir() -> Path:
-    """Return user-private (0700) Antigravity home directory for companion PID/stamp files."""
+    """Return the Antigravity home directory used for companion PID/stamp/state files.
+
+    An existing home belongs to the IDE and is left untouched; only a directory this plugin creates
+    itself is made user-private (0700).
+    """
     homes = tm.candidate_antigravity_homes()
     state_dir: Path | None = None
     for root in homes:
@@ -251,11 +377,13 @@ def _companion_state_dir() -> Path:
         state_dir = homes[0] if homes else (Path.home() / ".gemini" / "antigravity-insiders")
         if state_dir.is_symlink():
             state_dir = state_dir.resolve()
+        created = not state_dir.exists()
         state_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(state_dir, 0o700)
-    except OSError:
-        pass
+        if created:
+            try:
+                os.chmod(state_dir, 0o700)
+            except OSError:
+                pass
     return state_dir
 
 
@@ -276,7 +404,10 @@ def _ensure_titlebar_companion() -> None:
     except Exception:
         pass
     try:
-        win_node = Path("/mnt/c/Program Files/nodejs/node.exe")
+        import shutil
+
+        win_node_cmd = shutil.which("node.exe")
+        win_node = Path(win_node_cmd) if win_node_cmd else Path("/mnt/c/Program Files/nodejs/node.exe")
         if win_node.is_file():
             import time
 
@@ -341,7 +472,7 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
                     "systemMessage": {
                         "systemMessage": (
                             "<agy-scope>\n"
-                            "STOP: This subagent was previously killed via manage_subagents and appears "
+                            "STOP: This subagent was previously killed via manage_subagents or swarm and appears "
                             "to have auto-resumed on startup. Stop immediately to avoid burning quota (#208251).\n"
                             "</agy-scope>"
                         )
@@ -473,19 +604,29 @@ def _fetch_pinned_mem_rules(workspace_path: str | None) -> str | None:
                 pass
 
 
-def _pop_pending_warnings(conv_id: Any) -> list[str]:
+def _pop_pending_warning_items(conv_id: Any) -> list[tuple[str, str]]:
+    """Pop queued warnings as (category, message) pairs so undelivered ones can be re-queued."""
     if not conv_id or not hasattr(tl, "pop_pending_warnings"):
         return []
     try:
         raw = tl.pop_pending_warnings(str(conv_id)) or []
-        out: list[str] = []
+        out: list[tuple[str, str]] = []
         for item in raw:
-            msg = str(item.get("message") if isinstance(item, dict) else item or "").strip()
+            if isinstance(item, dict):
+                msg = str(item.get("message") or "").strip()
+                cat = str(item.get("category") or "general")
+            else:
+                msg = str(item or "").strip()
+                cat = "general"
             if msg:
-                out.append(msg)
+                out.append((cat, msg))
         return out
     except Exception:
         return []
+
+
+def _pop_pending_warnings(conv_id: Any) -> list[str]:
+    return [msg for _, msg in _pop_pending_warning_items(conv_id)]
 
 
 def _queue_warning(conv_id: Any, category: str, message: str) -> None:
@@ -497,14 +638,22 @@ def _queue_warning(conv_id: Any, category: str, message: str) -> None:
         pass
 
 
-def _check_swarm_worker_health(conv_id: str | None, tpath: str | None) -> list[str]:
+def _check_swarm_worker_health(
+    conv_id: str | None,
+    tpath: str | None,
+    *,
+    swarm_members: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
     """O(1) check of active swarm worker telemetry from pattern_state_path()."""
     if not conv_id:
         return []
     try:
-        _, members = tm.extract_swarm_members_from_transcript(
-            transcript_path=tpath, conversation_id=conv_id
-        )
+        if swarm_members is None:
+            _, members = tm.extract_swarm_members_from_transcript(
+                transcript_path=tpath, conversation_id=conv_id
+            )
+        else:
+            members = swarm_members
         if not members:
             return []
         pfile = tm.pattern_state_path()
@@ -545,17 +694,86 @@ def _should_spawn_rates_refresh(home: Path, *, now: float | None = None) -> bool
     """Debounce background worker_health --refresh spawns with a 60s stamp file."""
     now = time.time() if now is None else now
     stamp = home / "agy_scope_rates_refresh.stamp"
-    try:
-        if stamp.is_file() and (now - stamp.stat().st_mtime) < _RATES_REFRESH_DEBOUNCE_S:
+    with sl.file_lock(str(stamp) + ".lock"):
+        try:
+            if stamp.is_symlink():
+                stamp.unlink()
+        except OSError:
             return False
-    except OSError:
-        pass
-    try:
-        stamp.write_text(f"{now}\n", encoding="utf-8")
-        os.utime(stamp, (now, now))
-    except OSError:
-        pass
-    return True
+        try:
+            if stamp.is_file() and (now - stamp.stat().st_mtime) < _RATES_REFRESH_DEBOUNCE_S:
+                return False
+        except OSError:
+            pass
+        try:
+            stamp.write_text(f"{now}\n", encoding="utf-8")
+            os.utime(stamp, (now, now))
+        except OSError:
+            pass
+        return True
+
+
+_SUBAGENT_HINTS = (
+    "invoke_subagent",
+    "manage_subagents",
+    "swarm",
+    "sender=",
+    "Created the following subagent",
+)
+_SUBAGENT_NESTED_KEYS = ("tool_calls", "toolCalls", "toolCall", "tool_call", "args", "result", "output")
+
+
+def _subagent_text_of(node: dict[str, Any]) -> str | None:
+    """Cheap pre-filter: return searchable text for nodes that mention subagent tools, else None.
+
+    Avoids json.dumps of every node (planner nodes carry large thinking/content fields): only top-level
+    strings and the small tool-call containers are inspected.
+    """
+    parts: list[str] = []
+    for key, val in node.items():
+        if isinstance(val, str):
+            parts.append(val)
+        elif key in _SUBAGENT_NESTED_KEYS and isinstance(val, (dict, list)):
+            try:
+                parts.append(json.dumps(val, ensure_ascii=True))
+            except (TypeError, ValueError):
+                continue
+    text = "\n".join(parts)
+    if not any(h in text for h in _SUBAGENT_HINTS):
+        return None
+    return text
+
+
+def _extract_subagent_ids_from_nodes(
+    nodes: list[dict[str, Any]],
+    *,
+    conversation_id: str | None = None,
+    swarm_members: dict[str, dict[str, Any]] | None = None,
+    max_nodes: int = 400,
+) -> list[str]:
+    """Extract child subagent/swarm conversation IDs from already-loaded nodes without re-reading disk."""
+    found: list[str] = []
+    seen: set[str] = set()
+    if swarm_members:
+        for cid in swarm_members:
+            if cid != conversation_id and cid not in seen:
+                seen.add(cid)
+                found.append(cid)
+    for node in reversed(nodes[-max_nodes:]):
+        if not isinstance(node, dict):
+            continue
+        raw_str = _subagent_text_of(node)
+        if raw_str is not None:
+            for match in tm._SUBAGENT_ID_RE.findall(raw_str):
+                if match != conversation_id and match not in seen:
+                    seen.add(match)
+                    found.append(match)
+            if "sender=" in raw_str:
+                for match in tm._SUBAGENT_SENDER_RE.findall(raw_str):
+                    if match != conversation_id and match not in seen:
+                        seen.add(match)
+                        found.append(match)
+    return found
 
 
 def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
@@ -570,7 +788,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                     "systemMessage": {
                         "systemMessage": (
                             "<agy-scope>\n"
-                            "STOP: This subagent was previously killed via manage_subagents and appears "
+                            "STOP: This subagent was previously killed via manage_subagents or swarm and appears "
                             "to have auto-resumed. Stop immediately to avoid burning quota.\n"
                             "</agy-scope>"
                         )
@@ -588,13 +806,23 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
 
     is_sub = tm.is_subagent_session(transcript_path=tpath, conversation_id=conv_id, payload=payload)
     has_swarm = (not is_sub) and tm.has_swarm_members_file(transcript_path=tpath, conversation_id=conv_id)
+    has_subagents = has_swarm or (
+        (not is_sub)
+        and bool(
+            tm.extract_subagent_ids_from_transcript(
+                transcript_path=tpath,
+                conversation_id=conv_id,
+                max_nodes=200,
+            )
+        )
+    )
 
     metrics = tm.analyze_transcript(
         transcript_path=tpath,
         conversation_id=conv_id,
         use_cooldowns=True,
         include_live_idle_gap=True,
-        include_subagents=has_swarm,
+        include_subagents=has_subagents,
         include_quota=False,
         hook_mode=True,
     )
@@ -610,7 +838,8 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         mem_reminder = _fetch_pinned_mem_rules(ws_path)
         if mem_reminder:
             alerts.append(mem_reminder)
-    alerts.extend(_pop_pending_warnings(conv_id))
+    _pending = _pop_pending_warning_items(conv_id)
+    alerts.extend(msg for _, msg in _pending)
     if conv_id and not is_sub:
         try:
             if ps.should_remind(str(conv_id)):
@@ -623,7 +852,21 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             alerts.append(_stale)
     except Exception:
         pass
-    alerts.extend(_check_swarm_worker_health(str(conv_id) if conv_id else None, str(tpath) if tpath else None))
+    _swarm_members: dict[str, dict[str, Any]] = {}
+    if has_swarm:
+        try:
+            _, _swarm_members = tm.extract_swarm_members_from_transcript(
+                transcript_path=tpath, conversation_id=conv_id
+            )
+        except Exception:
+            _swarm_members = {}
+        alerts.extend(
+            _check_swarm_worker_health(
+                str(conv_id) if conv_id else None,
+                str(tpath) if tpath else None,
+                swarm_members=_swarm_members,
+            )
+        )
     try:
         import quota_collector as qc
 
@@ -636,24 +879,31 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         import latency_breakdown as lb
         import worker_health as wh
 
-        _cap_path = tm.find_transcript_path(
+        _resolved_tp = metrics.get("transcript_path")
+        _cap_path = Path(str(_resolved_tp)) if _resolved_tp and Path(str(_resolved_tp)).is_file() else tm.find_transcript_path(
             conversation_id=str(conv_id) if conv_id else None,
             transcript_path=str(tpath) if tpath else None,
         )
         if _cap_path is not None:
             _all_nodes: list[dict[str, Any]] | None = None
-            try:
-                if _cap_path.stat().st_size <= 8 * 1024 * 1024:
-                    _all_nodes = lb.load_nodes(_cap_path)
-            except OSError:
-                pass
+            if not is_sub:
+                try:
+                    if _cap_path.stat().st_size <= 8 * 1024 * 1024:
+                        # Fan-out detectors only look at recent launches; bound the json parse to the tail.
+                        _all_nodes = lb.load_nodes(_cap_path, max_lines=_FANOUT_MAX_LINES)
+                except OSError:
+                    pass
             _cap_nodes = _all_nodes[-300:] if _all_nodes is not None else lb.load_nodes(_cap_path, max_lines=300)
             _rec = None
             try:
                 _home = wh._antigravity_home()
                 if _home is not None:
                     _rates, _stale = wh.load_rates(_home)
-                    if _stale and _should_spawn_rates_refresh(_home):
+                    if (
+                        _stale
+                        and os.environ.get(_NO_BACKGROUND_REFRESH_ENV, "").strip().lower() not in ("1", "true", "yes", "on")
+                        and _should_spawn_rates_refresh(_home)
+                    ):
                         subprocess.Popen(
                             [sys.executable, str(Path(__file__).resolve().parent / "worker_health.py"), "--refresh"],
                             stdin=subprocess.DEVNULL,
@@ -671,21 +921,40 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             if not is_sub and _all_nodes is not None:
                 import fanout_detectors as fd
 
-                _events = fd.extract_events(_all_nodes)
+                _board_events: list[tuple[float, str]] = []
+                if has_swarm and _swarm_members:
+                    _name_to_cid = {
+                        str(info.get("name") or "").strip(): cid
+                        for cid, info in _swarm_members.items()
+                        if isinstance(info, dict) and info.get("name")
+                    }
+                    _bstats = tm.extract_swarm_board_stats(
+                        transcript_path=tpath,
+                        conversation_id=str(conv_id) if conv_id else None,
+                    )
+                    for _bts, _bag in _bstats.get("board_events") or []:
+                        _bcid = _name_to_cid.get(_bag)
+                        if _bcid:
+                            _board_events.append((_bts, _bcid))
+                _events = fd.extract_events(_all_nodes, board_events=_board_events or None)
                 alerts.extend(fd.fanout_alerts(_all_nodes, events=_events))
                 _ib = wh.idle_budget(_events)
                 if _ib:
                     alerts.append(_ib)
-                _wids = tm.extract_subagent_ids_from_transcript(
-                    transcript_path=str(_cap_path), conversation_id=str(conv_id) if conv_id else None
-                )
-                _brain = _cap_path.parents[3]
-                _reported = {w for _, w in _events["worker_msgs"]}
-                _worker_nodes = wh.preload_worker_nodes(_brain, _wids) if _wids else {}
-                for _fn in (wh.stalled_workers, wh.trivial_workers, wh.loop_thrash_workers):
-                    _m = _fn(_brain, _wids, reported=_reported, worker_nodes=_worker_nodes)
-                    if _m:
-                        alerts.append(_m)
+                if has_swarm or _events["launch_nodes"] or _events["worker_msgs"] or _events["churn"]:
+                    _wids = _extract_subagent_ids_from_nodes(
+                        _all_nodes,
+                        conversation_id=str(conv_id) if conv_id else None,
+                        swarm_members=_swarm_members,
+                    )
+                    _brain = _cap_path.parents[3] if len(_cap_path.parents) > 3 else None
+                    if _wids and _brain is not None:
+                        _reported = {w for _, w in _events["worker_msgs"]}
+                        _worker_nodes = wh.preload_worker_nodes(_brain, _wids)
+                        for _fn in (wh.stalled_workers, wh.trivial_workers, wh.loop_thrash_workers):
+                            _m = _fn(_brain, _wids, reported=_reported, worker_nodes=_worker_nodes)
+                            if _m:
+                                alerts.append(_m)
     except Exception:
         pass
     alerts = list(dict.fromkeys(alerts))
@@ -697,11 +966,23 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                 alerts = [a for a in alerts if a.startswith(_CRITICAL_PREFIXES)]
         except (TypeError, ValueError):
             pass
-    if not alerts:
-        return {}
-
-    alerts = _prioritize_alerts(alerts)
-    if _should_suppress_repeated_pre_invocation(str(conv_id) if conv_id else None, alerts):
+    # Dedup first, then prioritize/cap, so items past the cap are not lost behind already-seen ones.
+    _eligible = set(alerts)
+    _overflow: list[str] = []
+    suppressed = (not alerts) or _should_suppress_repeated_pre_invocation(
+        str(conv_id) if conv_id else None,
+        alerts,
+        max_alerts=_MAX_PRE_INVOCATION_ALERTS,
+        overflow_out=_overflow,
+    )
+    # Popped pending warnings filtered out by invocationNum or capped out are re-queued, not lost
+    # (ones dropped by dedup were already shown within the TTL).
+    if _pending:
+        _overflow_set = set(_overflow)
+        for cat, msg in _pending:
+            if msg not in _eligible or msg in _overflow_set:
+                _queue_warning(conv_id, cat, msg)
+    if suppressed:
         return {}
     body = "\n".join(f"- {a}" for a in alerts)
     header_parts = [
@@ -722,24 +1003,83 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         if crot.get("bloat_detected") or tool_ratio >= 40.0 or rot_pct >= 15.0:
             header_parts.append(f"Tool bloat: {tool_ratio:.0f}% (rot {rot_pct:.0f}%)")
     header = "[" + " | ".join(header_parts) + "]"
+    msg_text = f"<agy-scope>\n{header}\n{body}\n</agy-scope>"
+    if os.environ.get("AGY_SCOPE_USER_ONLY") == "1":
+        return {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": "",
+                        "metadata": {"user_markdown": f"**AGY Scope** `{header}`\n{body}"},
+                    }
+                }
+            ]
+        }
     return {
         "injectSteps": [
             {
                 "systemMessage": {
-                    "systemMessage": f"<agy-scope>\n{header}\n{body}\n</agy-scope>"
+                    "systemMessage": msg_text
                 }
             }
         ]
     }
 
 
+def _decode_arg_value(key: str, val: Any) -> Any:
+    """Undo Antigravity's per-arg JSON encoding ('"kill"' -> 'kill', 'true' -> True, '10' -> 10).
+
+    Free-text keys only ever lose one string layer; list-valued keys may decode to lists. Anything that
+    does not parse (or would turn into an unexpected container) is returned unchanged.
+    """
+    if not isinstance(val, str):
+        return val
+    raw = val.strip()
+    if not raw:
+        return val
+    try:
+        dec = json.loads(raw)
+    except ValueError:
+        return val
+    if isinstance(dec, str):
+        return dec
+    if key in _TEXT_ARG_KEYS:
+        return val
+    if dec is None or isinstance(dec, (bool, int, float)):
+        return dec
+    if isinstance(dec, list) and key in _LIST_ARG_KEYS:
+        return dec
+    return val
+
+
+def _decode_args(args: dict[str, Any]) -> dict[str, Any]:
+    return {str(k): _decode_arg_value(str(k), v) for k, v in args.items()}
+
+
+def _arg_bool(val: Any) -> bool:
+    """Parse booleans that may arrive as True, 'true', '"false"', 1, ... ('false' is False, unlike bool('false'))."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().strip('"').strip().lower() in ("true", "1", "yes", "on")
+    return False
+
+
 def _extract_tool_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Return (tool_name, args) with every arg value JSON-decoded once, centrally."""
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
     tool_name = str(tool_call.get("name") or payload.get("tool_name") or "")
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else payload.get("tool_input") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            args = {}
     if not isinstance(args, dict):
         args = {}
-    return tool_name, args
+    return tool_name, _decode_args(args)
 
 
 def _extract_edit_content(args: dict[str, Any]) -> str:
@@ -758,12 +1098,179 @@ def _extract_edit_content(args: dict[str, Any]) -> str:
             if isinstance(e, dict)
         )
     return str(
-        args.get("Content")
+        args.get("CodeContent")
+        or args.get("Content")
         or args.get("content")
         or args.get("Replacement")
         or args.get("ReplacementContent")
         or ""
     )
+
+
+def _tool_call_key(payload: dict[str, Any], tool_name: str, conv_id: Any) -> str:
+    tc = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tc_id = str(tc.get("id") or "").strip()
+    if tc_id:
+        return tc_id
+    # No call id: disambiguate parallel calls of the same tool by their (decoded) args.
+    _, args = _extract_tool_call(payload)
+    digest = hashlib.sha1(
+        json.dumps(args, sort_keys=True, default=str).encode("utf-8", errors="replace")
+    ).hexdigest()[:12]
+    return f"{conv_id or ''}:{tool_name}:{digest}"
+
+
+_INFLIGHT_TTL_S = 3600.0
+_INFLIGHT_MAX_ENTRIES = 64
+_TIMINGS_KEEP_LINES = 200
+_TIMINGS_TRIM_BYTES = 64 * 1024
+
+
+def _load_inflight(p: Path) -> dict[str, list[float]]:
+    """Load {key: [start_ts, ...]} (FIFO per key); accepts the legacy {key: start_ts} format."""
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8", errors="replace")) if p.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    now = time.time()
+    out: dict[str, list[float]] = {}
+    for k, v in raw.items():
+        vals = v if isinstance(v, list) else [v]
+        keep = [float(t) for t in vals if isinstance(t, (int, float)) and not isinstance(t, bool) and (now - t) < _INFLIGHT_TTL_S]
+        if keep:
+            out[str(k)] = keep
+    return out
+
+
+def _record_inflight_tool_start(payload: dict[str, Any], tool_name: str, conv_id: Any) -> None:
+    """Record a tool start under an inter-process lock + atomic replace (parallel PreToolUse calls)."""
+    if not tool_name or tool_name not in POST_TOOL_USE_TOOLS:
+        return  # PostToolUse never fires for it, so the entry could never be consumed
+    key = _tool_call_key(payload, tool_name, conv_id)
+    p = _companion_state_dir() / "inflight_tools.json"
+    if p.is_symlink():
+        return
+    try:
+        with sl.file_lock(str(p) + ".lock"):
+            data = _load_inflight(p)
+            data.setdefault(key, []).append(time.time())
+            total = sum(len(v) for v in data.values())
+            while total > _INFLIGHT_MAX_ENTRIES and data:
+                oldest_k = min(data, key=lambda k: data[k][0])
+                data[oldest_k].pop(0)
+                if not data[oldest_k]:
+                    data.pop(oldest_k)
+                total -= 1
+            tm._atomic_write_json(p, data, prefix=".agy_inflight_")
+    except OSError:
+        pass
+
+
+def _append_tool_timing(timings_p: Path, rec: str) -> None:
+    """Append-only (O_APPEND) under the lock; trim to the last N lines atomically once the file grows."""
+    if timings_p.is_symlink():
+        return
+    try:
+        with sl.file_lock(str(timings_p) + ".lock"):
+            fd = os.open(str(timings_p), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fh.write(rec + "\n")
+            if timings_p.stat().st_size > _TIMINGS_TRIM_BYTES:
+                lines = timings_p.read_text(encoding="utf-8", errors="replace").splitlines()[-_TIMINGS_KEEP_LINES:]
+                tmp = timings_p.with_name(f".{timings_p.name}.{os.getpid()}.tmp")
+                try:
+                    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    sl.replace_with_retry(tmp, timings_p)
+                finally:
+                    try:
+                        if tmp.exists():
+                            tmp.unlink()
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def _consume_inflight_tool_duration(payload: dict[str, Any], tool_name: str, conv_id: Any) -> float | None:
+    if not tool_name:
+        return None
+    state_dir = _companion_state_dir()
+    p = state_dir / "inflight_tools.json"
+    if p.is_symlink() or not p.is_file():
+        return None
+    key = _tool_call_key(payload, tool_name, conv_id)
+    start_ts: float | None = None
+    try:
+        with sl.file_lock(str(p) + ".lock"):
+            data = _load_inflight(p)
+            starts = data.get(key)
+            if not starts:
+                return None
+            start_ts = starts.pop(0)
+            if not starts:
+                data.pop(key, None)
+            tm._atomic_write_json(p, data, prefix=".agy_inflight_")
+    except OSError:
+        return None
+    if start_ts is None:
+        return None
+    duration_ms = round(max(0.0, (time.time() - float(start_ts)) * 1000.0), 1)
+    rec = json.dumps(
+        {
+            "ts": round(time.time(), 3),
+            "conv_id": str(conv_id or ""),
+            "tool": tool_name,
+            "duration_ms": duration_ms,
+        },
+        ensure_ascii=True,
+    )
+    _append_tool_timing(state_dir / "tool_timings.jsonl", rec)
+    return duration_ms
+
+
+_LOOP_STREAK_DENY = 4
+_LOOP_TRANSCRIPT_TAIL_LINES = 200
+
+
+def _transcript_tool_names_tail(payload: dict[str, Any], conv_id: Any) -> list[str] | None:
+    """Ordered tool-call names from the transcript tail (every tool, not only hook-matched ones), or None."""
+    tpath = payload.get("transcriptPath") or payload.get("transcript_path")
+    try:
+        import fanout_detectors as fd
+        import latency_breakdown as lb
+
+        path = tm.find_transcript_path(
+            conversation_id=str(conv_id) if conv_id else None,
+            transcript_path=str(tpath) if tpath else None,
+        )
+        if path is None:
+            return None
+        names: list[str] = []
+        for node in lb.load_nodes(path, max_lines=_LOOP_TRANSCRIPT_TAIL_LINES):
+            for tc in fd._tool_calls(node):
+                name = str(tc.get("name") or "")
+                if name:
+                    names.append(name)
+        return names or None
+    except Exception:
+        return None
+
+
+def _loop_confirmed_by_transcript(payload: dict[str, Any], conv_id: Any, tool_name: str) -> bool:
+    """The hook only sees matched tools, so `run_command X; grep_search; run_command X` looks identical to
+    the streak counter. Confirm against the transcript: the trailing tool calls must all be ``tool_name``
+    (no other tool in between). Without a readable transcript, trust the streak counter."""
+    names = _transcript_tool_names_tail(payload, conv_id)
+    if names is None:
+        return True
+    run = 0
+    for name in reversed(names):
+        if name != tool_name:
+            break
+        run += 1
+    return run >= _LOOP_STREAK_DENY - 1
 
 
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
@@ -777,21 +1284,18 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             tl.record_guardrail_block("killed_subagent", 5000)
         except Exception:
             pass
-        return {
-            "decision": "deny",
-            "reason": (
-                "AGY Scope: This subagent was previously killed via manage_subagents. "
-                "Blocking tool execution to prevent auto-resume quota burn (#208251)."
-            ),
-        }
+        return dict(_KILLED_SUBAGENT_DENY)
 
     if conv_id and tool_name and os.environ.get("AGY_ALLOW_LOOP") != "1":
         raw_sig = f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)[:512]}"
         sig = hashlib.sha1(raw_sig.encode("utf-8", errors="replace")).hexdigest()
         try:
             streak = tl.record_and_check_tool_streak(str(conv_id), sig)
-            if streak >= 4:
-                tl.record_guardrail_block("tool_loop", 4000)
+            if streak >= _LOOP_STREAK_DENY and _loop_confirmed_by_transcript(payload, conv_id, tool_name):
+                try:
+                    tl.record_guardrail_block("tool_loop", 4000)
+                except Exception:
+                    pass
                 return {
                     "decision": "deny",
                     "reason": (
@@ -821,12 +1325,16 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     ),
                 }
         if (
-            tool_name in {"write_file", "Write"}
-            and bool(args.get("Overwrite") or args.get("overwrite"))
-            and not bool(args.get("Append") or args.get("append"))
+            tool_name in {"write_file", "write_to_file"}
+            and _arg_bool(args.get("Overwrite", args.get("overwrite")))
+            and not _arg_bool(args.get("Append", args.get("append")))
             and os.environ.get("AGY_ALLOW_FULL_OVERWRITE") != "1"
         ):
-            target_path = str(args.get("Path") or args.get("path") or args.get("file_path") or "")
+            target_path = str(
+                args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path") or ""
+            )
+            if target_path and not os.path.isabs(os.path.expanduser(target_path)) and _workspace_path(payload):
+                target_path = os.path.join(_workspace_path(payload), target_path)
             if target_path and os.path.isfile(target_path):
                 try:
                     with open(target_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -857,7 +1365,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     elif tool_name in _READ_TOOLS:
         if os.environ.get("AGY_ALLOW_WHOLE_READ") != "1":
-            read_reason = _check_whole_file_read(tool_name, args)
+            read_reason = _check_whole_file_read(tool_name, args, _workspace_path(payload))
             if read_reason:
                 try:
                     tl.record_guardrail_block("whole_file_read", 6000)
@@ -903,7 +1411,10 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     elif tool_name == "run_command":
         cmd = str(args.get("CommandLine") or args.get("command") or "")
-        if not args.get("IsDaemon") and _DAEMON_CMD_RE.search(cmd):
+        if not _arg_bool(args.get("IsDaemon")) and _DAEMON_CMD_RE.search(cmd):
+            if os.environ.get("AGY_SCOPE_AUTO_DAEMON") == "1":
+                _record_inflight_tool_start(payload, tool_name, conv_id)
+                return {"decision": "allow", "overwrite": {"IsDaemon": True}}
             return {
                 "decision": "ask",
                 "reason": (
@@ -924,6 +1435,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
             }
 
+    _record_inflight_tool_start(payload, tool_name, conv_id)
     return {}
 
 
@@ -931,9 +1443,10 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
     tool_name, args = _extract_tool_call(payload)
     conv_id = payload.get("conversationId") or payload.get("conversation_id")
     tpath = payload.get("transcriptPath") or payload.get("transcript_path")
+    _consume_inflight_tool_duration(payload, tool_name, conv_id)
 
     if tool_name == "manage_subagents":
-        action = str(args.get("Action") or "").lower()
+        action = str(args.get("Action") or args.get("action") or "").strip().lower()
         if action == "kill":
             ids = args.get("ConversationIds") or []
             single_id = args.get("ConversationId")
@@ -973,13 +1486,16 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     conversation_id=conv_id,
                 )
                 killed_ids = [
-                    cid for cid, info in swarm_members.items() if info.get("name") == target_name
+                    cid
+                    for cid, info in swarm_members.items()
+                    if info.get("name") == target_name
+                    or str(info.get("name") or "").startswith(f"{target_name}-")
                 ]
                 if killed_ids:
                     tm.record_killed_subagents(killed_ids)
 
     elif tool_name == "run_command":
-        if not args.get("IsDaemon"):
+        if not _arg_bool(args.get("IsDaemon")):
             cmd = str(args.get("CommandLine") or args.get("command") or "")
             if _DAEMON_CMD_RE.search(cmd):
                 _queue_warning(
@@ -994,7 +1510,11 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 _net_risk = lb.network_hang_risk(cmd)
                 if _net_risk:
                     _queue_warning(conv_id, "network_timeout", _net_risk)
-                elif _NOISY_CMD_RE.search(cmd) and not _PIPE_FILTER_RE.search(cmd):
+                elif (
+                    os.environ.get("AGY_ALLOW_NOISY_CMD") != "1"
+                    and _NOISY_CMD_RE.search(cmd)
+                    and not _PIPE_FILTER_RE.search(cmd)
+                ):
                     _queue_warning(
                         conv_id,
                         "noisy_command",
@@ -1019,9 +1539,10 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     "to avoid 60s/90s 'unexpected EOF' retry loops.",
                 )
     elif tool_name in _READ_TOOLS:
-        read_warn = _check_whole_file_read(tool_name, args)
-        if read_warn:
-            _queue_warning(conv_id, "whole_file_read", read_warn)
+        if os.environ.get("AGY_ALLOW_WHOLE_READ") != "1":
+            read_warn = _check_whole_file_read(tool_name, args, _workspace_path(payload))
+            if read_warn:
+                _queue_warning(conv_id, "whole_file_read", read_warn)
     elif tool_name in _PLAN_MODE_TOOLS:
         metrics = tm.get_latest_context_summary(transcript_path=tpath, conversation_id=conv_id)
         total_ctx = tm._safe_int(metrics.get("total_context_tokens"))
@@ -1058,37 +1579,31 @@ def handle_post_invocation(payload: dict[str, Any]) -> dict[str, Any]:
             tm.write_pattern_state(metrics)
         except Exception:
             pass
-        import quota_collector as qc
-
-        tl.record_turn(
-            conversation_id=conv_id,
-            model=str(metrics.get("model") or "unknown"),
-            total_context_tokens=tm._safe_int(metrics.get("total_context_tokens")),
-            input_tokens=tm._safe_int(metrics.get("input_tokens")),
-            cache_read_tokens=tm._safe_int(metrics.get("cache_read_tokens")),
-            cache_hit_pct=tm._safe_float(metrics.get("cache_hit_pct")),
-            inter_turn_gap_s=metrics.get("inter_turn_gap_seconds"),
-            output_tokens=tm._safe_int(metrics.get("output_tokens")),
-            weighted_burn_tokens=qc.compute_weighted_burn_tokens(
-                tm._safe_int(metrics.get("input_tokens")),
-                tm._safe_int(metrics.get("cache_read_tokens")),
-                tm._safe_int(metrics.get("output_tokens")),
-                str(metrics.get("model") or "unknown"),
-            ),
+        _model = str(metrics.get("model") or "unknown")
+        _recent = metrics.get("recent_turns")
+        tl.record_new_turns(
+            conv_id,
+            _recent if isinstance(_recent, list) else [],
+            fallback_model=_model,
         )
         tl.record_model_ceiling_observation(
-            str(metrics.get("model") or "unknown"),
+            _model,
             tm._safe_int(metrics.get("total_context_tokens")),
             pre_compaction_tokens=metrics.get("pre_compaction_tokens"),
+            conversation_id=conv_id,
+            compaction_key=str(metrics.get("compaction_event_key") or ""),
         )
     return {}
 
 
 _PRETOOL_DECISIONS = {"ask", "force_ask", "deny"}
 _PRETOOL_WATCHDOG_S = 3.5
+_EVENT_WATCHDOG_S = 4.0
 _KILL_SWITCH_FILE = "hooks_disabled"
-# Files that make up the hook machinery itself: blocking edits to these can lock the user out of the fix.
-_SELF_PROTECT_RE = re.compile(r"(?:^|/)(?:hooks\.json|hook_runner\.py|command_guard\.py|qa-hook\.cjs)$")
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+# This plugin's own hook machinery: blocking edits to these can lock the user out of the fix. Only these exact
+# paths qualify (any other project's hooks.json is an ordinary file).
+_SELF_PROTECT_FILES = (_PLUGIN_ROOT / "hooks.json", _PLUGIN_ROOT / "scripts" / "hook_runner.py")
 
 
 def _pretool_kill_switch_active() -> bool:
@@ -1103,11 +1618,22 @@ def _pretool_kill_switch_active() -> bool:
         return False
 
 
-def _is_self_protected_edit(tool_name: str, args: dict[str, Any]) -> bool:
+def _is_self_protected_edit(tool_name: str, args: dict[str, Any], workspace: str | None = None) -> bool:
     if tool_name not in _EDIT_TOOLS:
         return False
-    target = str(args.get("Path") or args.get("path") or args.get("file_path") or args.get("TargetFile") or "")
-    return bool(target) and bool(_SELF_PROTECT_RE.search(target.replace("\\", "/")))
+    target = str(args.get("Path") or args.get("path") or args.get("file_path") or args.get("TargetFile") or "").strip()
+    if not target:
+        return False
+    try:
+        p = Path(os.path.expanduser(target))
+        if not p.is_absolute():
+            if not workspace:
+                return False
+            p = Path(os.path.expanduser(workspace)) / p
+        resolved = p.resolve()
+        return any(resolved == f.resolve() for f in _SELF_PROTECT_FILES)
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def sanitize_pre_tool_use_response(resp: Any) -> dict[str, Any]:
@@ -1118,26 +1644,63 @@ def sanitize_pre_tool_use_response(resp: Any) -> dict[str, Any]:
     if not isinstance(resp, dict) or not resp:
         return {}
     decision = str(resp.get("decision") or "").strip().lower()
+    overwrite = resp.get("overwrite")
+    if decision == "allow" and isinstance(overwrite, dict) and overwrite:
+        return {"decision": "allow", "overwrite": overwrite}
     if decision not in _PRETOOL_DECISIONS:
         return {}
     reason = str(resp.get("reason") or "").strip() or f"AGY Scope flagged this tool call ({decision})."
-    return {"decision": decision, "reason": reason}
+    out: dict[str, Any] = {"decision": decision, "reason": reason}
+    if isinstance(overwrite, dict) and overwrite:
+        out["overwrite"] = overwrite
+    return out
+
+
+_KILLED_SUBAGENT_DENY = {
+    "decision": "deny",
+    "reason": (
+        "AGY Scope: This subagent was previously killed via manage_subagents or swarm. "
+        "Blocking tool execution to prevent auto-resume quota burn (#208251)."
+    ),
+}
+
+
+def _start_watchdog(seconds: float, fallback: dict[str, Any] | None):
+    """Exit 0 before the host's 5 s hook timeout, printing ``fallback`` (if any) unless output was already sent."""
+    def _fire() -> None:
+        try:
+            with _EMIT_LOCK:
+                if fallback is not None and not _EMITTED[0]:
+                    sys.stdout.write(json.dumps(fallback, ensure_ascii=True) + "\n")
+                    sys.stdout.flush()
+                _EMITTED[0] = True
+        except BaseException:  # noqa: BLE001
+            pass
+        os._exit(0)
+
+    watchdog = threading.Timer(seconds, _fire)
+    watchdog.daemon = True
+    watchdog.start()
+    return watchdog
 
 
 def _run_pre_tool_use() -> None:
     """PreToolUse entrypoint: exit 0 within the host's 5 s timeout and print nothing unless blocking with a reason."""
-    import threading
-
     # stdin that never closes would otherwise hang past the host timeout, which surfaces as an empty-reason deny
-    watchdog = threading.Timer(_PRETOOL_WATCHDOG_S, lambda: os._exit(0))
-    watchdog.daemon = True
-    watchdog.start()
+    watchdog = _start_watchdog(_PRETOOL_WATCHDOG_S, None)
     try:
         payload = _read_stdin_json()
-        tool_name, args = _extract_tool_call(payload if isinstance(payload, dict) else {})
-        if _pretool_kill_switch_active() or _is_self_protected_edit(tool_name, args):
+        payload = payload if isinstance(payload, dict) else {}
+        tool_name, args = _extract_tool_call(payload)
+        if _pretool_kill_switch_active():
             return
-        resp = sanitize_pre_tool_use_response(handle_pre_tool_use(payload if isinstance(payload, dict) else {}))
+        if _is_self_protected_edit(tool_name, args, _workspace_path(payload)):
+            # Never block repairs to the plugin's own hooks, but a killed subagent stays blocked regardless.
+            conv_id = payload.get("conversationId") or payload.get("conversation_id")
+            if tm.is_killed_subagent(conv_id):
+                _emit(dict(_KILLED_SUBAGENT_DENY))
+            return
+        resp = sanitize_pre_tool_use_response(handle_pre_tool_use(payload))
         if resp:
             _emit(resp)
     except BaseException:  # noqa: BLE001 - a guard bug must never brick the agent loop
@@ -1148,10 +1711,41 @@ def _run_pre_tool_use() -> None:
 
 def main() -> None:
     _ensure_utf8_stdio()
+    with _EMIT_LOCK:
+        _EMITTED[0] = False
     event = sys.argv[1] if len(sys.argv) > 1 else ""
-    if event == "PreToolUse":
-        _run_pre_tool_use()
-        return
+    try:
+        if _pretool_kill_switch_active():
+            if event == "PreToolUse":
+                return
+            if event == "Stop":
+                _emit({"decision": "allow"})
+            else:
+                _emit({})
+            return
+        if event == "PreToolUse":
+            _run_pre_tool_use()
+            return
+        watchdog = _start_watchdog(_EVENT_WATCHDOG_S, {"decision": "allow"} if event == "Stop" else {})
+        try:
+            _dispatch_event(event)
+        finally:
+            watchdog.cancel()
+    except Exception as exc:  # noqa: BLE001 - fail-open so a hook bug never crashes Antigravity
+        try:
+            import diagnostics as _diag
+
+            _diag.record_error(f"hook:{event or 'unknown'}", exc)
+        except Exception:
+            pass
+        if event != "PreToolUse":
+            try:
+                _emit({"decision": "allow"} if event == "Stop" else {})
+            except Exception:
+                pass
+
+
+def _dispatch_event(event: str) -> None:
     payload = _read_stdin_json()
 
     if event == "SessionStart":
@@ -1166,7 +1760,7 @@ def main() -> None:
         try:
             import quota_collector as qc
 
-            qc.poll_and_record_quota(min_poll_interval_s=30.0, timeout_s=0.5)
+            qc.poll_and_record_quota(min_poll_interval_s=15.0, timeout_s=0.5)
         except Exception:
             pass
         _emit({"decision": "allow"})

@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _isolated_env  # noqa: E402,F401  (isolates HOME/ANTIGRAVITY_HOME before importing scripts)
 sys.path.insert(0, str(PLUGIN_ROOT / "scripts"))
 
 import transcript_metrics as tm  # noqa: E402

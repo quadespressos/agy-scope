@@ -1,0 +1,29 @@
+# Project metadata only. AGY Scope is installed as an Antigravity plugin by
+# cloning this repo (see install.sh / install.ps1); hooks and the MCP server run
+# the files under scripts/ directly with python3, so nothing is packaged as an
+# importable distribution and there are no console entry points. The empty
+# package/module lists below keep `pip wheel .` / `python -m build` valid
+# (setuptools would otherwise refuse the flat layout with several top-level dirs).
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-scope"
+version = "0.2.0"
+description = "Live context window, KV prompt-cache TTL, and quota/cost profiler for Google Antigravity."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [{name = "quadespressos"}]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/quadespressos/agy-scope"
+Repository = "https://github.com/quadespressos/agy-scope"
+
+[tool.setuptools]
+packages = []
+py-modules = []
+include-package-data = false

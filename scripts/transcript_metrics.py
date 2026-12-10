@@ -16,9 +16,10 @@ import math
 import os
 import re
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, NamedTuple
 
@@ -110,7 +111,8 @@ def redact_secrets(text: str) -> str:
 DEFAULT_WARN_TOKENS = _safe_int(os.environ.get("AGY_CONTEXT_WARN_TOKENS"), 120000)
 DEFAULT_URGENT_TOKENS = _safe_int(os.environ.get("AGY_CONTEXT_URGENT_TOKENS"), 160000)
 DEFAULT_EOF_CHUNK_TOKENS = _safe_int(os.environ.get("AGY_CONTEXT_EOF_TOKENS"), 140000)
-DEFAULT_CACHE_GAP_SECONDS = _safe_int(os.environ.get("AGY_CACHE_GAP_SECONDS"), 40)
+# Hard KV-cache TTL cliff shown in the UI countdown; never below the learned gap threshold.
+DEFAULT_CACHE_TTL_CLIFF_S = _safe_int(os.environ.get("AGY_CACHE_TTL_CLIFF_S"), 300)
 DEFAULT_LOOP_STEPS = _safe_int(os.environ.get("AGY_LOOP_MAX_STEPS"), 25)
 DEFAULT_COMPACTION_CEILING = _safe_int(os.environ.get("AGY_COMPACTION_CEILING"), 200000)
 _BLOAT_FLOOR_TOKENS = 300_000
@@ -246,9 +248,75 @@ def estimate_turn_cost(
     input_tokens: int,
     cache_read_tokens: int,
     output_tokens: int,
+    cache_write_tokens: int = 0,
 ) -> tuple[float, float, str]:
     """Return (cost_usd, cache_savings_usd, pricing_tier) for a single turn."""
-    return pc.estimate_turn_cost(model, input_tokens, cache_read_tokens, output_tokens, candidate_antigravity_homes)
+    return pc.estimate_turn_cost(
+        model,
+        input_tokens,
+        cache_read_tokens,
+        output_tokens,
+        candidate_antigravity_homes,
+        cache_write_tokens=cache_write_tokens,
+    )
+
+
+_CACHE_WRITE_KEYS = ("cache_creation_tokens", "cache_creation_input_tokens", "cache_write_tokens")
+
+
+def _node_cache_write_tokens(node: dict[str, Any]) -> int:
+    """Cache-creation tokens when the transcript reports them separately (0 otherwise)."""
+    for key in _CACHE_WRITE_KEYS:
+        if node.get(key) is not None:
+            return _safe_int(node.get(key))
+    return 0
+
+
+class _TurnCost(NamedTuple):
+    cost_usd: float
+    savings_usd: float
+    tier: str
+    actual_in_cost_usd: float
+    uncached_in_cost_usd: float
+    cold_penalty_usd: float
+
+
+def _turn_cost(
+    model: str,
+    input_tokens: int,
+    cache_read_tokens: int,
+    output_tokens: int,
+    cache_write_tokens: int = 0,
+    *,
+    cold_penalty_eligible: bool = True,
+) -> _TurnCost:
+    """Per-turn cost, cache savings, input-side cost (actual vs. all-uncached), and cold-cache penalty.
+
+    The cold penalty is the extra paid for re-reading uncached input that could have been a cache read; it is
+    not charged when the turn could never have been cached (first turn of a session, first turn after a
+    compaction: pass cold_penalty_eligible=False).
+    """
+    cost, savings, tier = estimate_turn_cost(model, input_tokens, cache_read_tokens, output_tokens, cache_write_tokens)
+    in_rate, cache_rate, _, _ = _resolve_pricing(model)
+    actual_in = (
+        input_tokens * in_rate
+        + cache_read_tokens * cache_rate
+        + cache_write_tokens * in_rate * pc.cache_write_multiplier(model)
+    ) / 1_000_000.0
+    uncached_in = ((input_tokens + cache_read_tokens + cache_write_tokens) * in_rate) / 1_000_000.0
+    penalty = (
+        round((input_tokens * max(0.0, in_rate - cache_rate)) / 1_000_000.0, 6)
+        if (cold_penalty_eligible and cache_read_tokens == 0 and input_tokens >= _cache_min_floor(model))
+        else 0.0
+    )
+    return _TurnCost(cost, savings, tier, actual_in, uncached_in, penalty)
+
+
+def _effective_cache_hit_pct(actual_in_cost: float, uncached_in_cost: float, fallback_pct: float) -> float:
+    """Input-cost-weighted cache efficiency: share of the all-uncached input bill avoided by cache reads."""
+    if uncached_in_cost > 0:
+        return round(max(0.0, (1.0 - (actual_in_cost / uncached_in_cost)) * 100.0), 1)
+    return fallback_pct
 
 
 def _extract_conversation_title(path: Path, max_lines: int = 30, max_chars: int = 44) -> str:
@@ -362,52 +430,54 @@ def record_active_session(
             return
     except Exception:
         pass
-    try:
-        now = time.time()
-        ws_str = str(workspace_path or "")
-        tp_str = str(transcript_path or "")
-        prev: dict[str, Any] = {}
-        if p.is_file() and not p.is_symlink():
-            try:
-                loaded = json.loads(p.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    prev = loaded
-            except Exception:
-                prev = {}
-        if prev:
-            prev_entry = prev
-            if ws_str and isinstance(prev.get("by_workspace"), dict):
-                prev_entry = prev["by_workspace"].get(ws_str) or {}
-            if (
-                isinstance(prev_entry, dict)
-                and prev_entry.get("conversation_id") == cid
-                and str(prev_entry.get("workspace_path") or "") == ws_str
-                and str(prev_entry.get("transcript_path") or "") == tp_str
-                and (now - _safe_float(prev_entry.get("updated_at"))) < 15.0
-                and prev.get("conversation_id") == cid
-            ):
-                return
-        entry = {
-            "conversation_id": cid,
-            "workspace_path": ws_str,
-            "transcript_path": tp_str,
-            "updated_at": now,
-        }
-        by_ws = prev.get("by_workspace") if isinstance(prev.get("by_workspace"), dict) else {}
-        by_ws = dict(by_ws)
-        if ws_str:
-            by_ws[ws_str] = entry
-            if len(by_ws) > 32:
-                oldest = sorted(by_ws, key=lambda k: _safe_float((by_ws[k] or {}).get("updated_at")))
-                for k in oldest[: len(by_ws) - 32]:
-                    by_ws.pop(k, None)
-        payload = dict(entry)
-        payload["by_workspace"] = by_ws
-        _atomic_write_json(p, payload, prefix=".cg_active_")
-    except OSError:
-        pass
+    with sl.file_lock(str(p) + ".lock"):
+        try:
+            now = time.time()
+            ws_str = str(workspace_path or "")
+            tp_str = str(transcript_path or "")
+            prev: dict[str, Any] = {}
+            if p.is_file() and not p.is_symlink():
+                try:
+                    loaded = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        prev = loaded
+                except Exception:
+                    prev = {}
+            if prev:
+                prev_entry = prev
+                if ws_str and isinstance(prev.get("by_workspace"), dict):
+                    prev_entry = prev["by_workspace"].get(ws_str) or {}
+                if (
+                    isinstance(prev_entry, dict)
+                    and prev_entry.get("conversation_id") == cid
+                    and str(prev_entry.get("workspace_path") or "") == ws_str
+                    and str(prev_entry.get("transcript_path") or "") == tp_str
+                    and (now - _safe_float(prev_entry.get("updated_at"))) < 15.0
+                    and prev.get("conversation_id") == cid
+                ):
+                    return
+            entry = {
+                "conversation_id": cid,
+                "workspace_path": ws_str,
+                "transcript_path": tp_str,
+                "updated_at": now,
+            }
+            by_ws = prev.get("by_workspace") if isinstance(prev.get("by_workspace"), dict) else {}
+            by_ws = dict(by_ws)
+            if ws_str:
+                by_ws[ws_str] = entry
+                if len(by_ws) > 32:
+                    oldest = sorted(by_ws, key=lambda k: _safe_float((by_ws[k] or {}).get("updated_at")))
+                    for k in oldest[: len(by_ws) - 32]:
+                        by_ws.pop(k, None)
+            payload = dict(entry)
+            payload["by_workspace"] = by_ws
+            _atomic_write_json(p, payload, prefix=".cg_active_")
+        except OSError:
+            pass
 
 
+_CACHE_LOCK = threading.Lock()
 _USER_TS_CACHE: dict[str, tuple[float, int, float]] = {}
 _SUBAGENT_CACHE: dict[str, tuple[float, int, bool]] = {}
 _USER_TS_TAIL_STEPS = (256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024)
@@ -418,10 +488,7 @@ def _node_user_ts(obj: Any) -> float:
         return 0.0
     if obj.get("source") != "USER_EXPLICIT" and obj.get("type") not in ("USER_INPUT", "USER_EXPLICIT"):
         return 0.0
-    raw = _node_created_at(obj)
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    return _parse_iso_ts(raw) or 0.0
+    return parse_timestamp(_node_created_at(obj)) or 0.0
 
 
 def last_user_step_ts(transcript_path: str | Path) -> float:
@@ -432,7 +499,8 @@ def last_user_step_ts(transcript_path: str | Path) -> float:
     except OSError:
         return 0.0
     key = str(path)
-    hit = _USER_TS_CACHE.get(key)
+    with _CACHE_LOCK:
+        hit = _USER_TS_CACHE.get(key)
     if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
         return hit[2]
     best = 0.0
@@ -460,9 +528,10 @@ def last_user_step_ts(transcript_path: str | Path) -> float:
                     break
     except OSError:
         return 0.0
-    if len(_USER_TS_CACHE) > 512:
-        _USER_TS_CACHE.clear()
-    _USER_TS_CACHE[key] = (st.st_mtime, st.st_size, best)
+    with _CACHE_LOCK:
+        if len(_USER_TS_CACHE) > 512:
+            _USER_TS_CACHE.clear()
+        _USER_TS_CACHE[key] = (st.st_mtime, st.st_size, best)
     return best
 
 
@@ -472,16 +541,18 @@ def _cached_is_subagent(transcript_path: Path, conversation_id: str) -> bool:
     except OSError:
         return False
     key = str(transcript_path)
-    hit = _SUBAGENT_CACHE.get(key)
+    with _CACHE_LOCK:
+        hit = _SUBAGENT_CACHE.get(key)
     if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
         return hit[2]
     try:
         res = is_subagent_session(transcript_path=transcript_path, conversation_id=conversation_id)
     except Exception:
         res = False
-    if len(_SUBAGENT_CACHE) > 512:
-        _SUBAGENT_CACHE.clear()
-    _SUBAGENT_CACHE[key] = (st.st_mtime, st.st_size, res)
+    with _CACHE_LOCK:
+        if len(_SUBAGENT_CACHE) > 512:
+            _SUBAGENT_CACHE.clear()
+        _SUBAGENT_CACHE[key] = (st.st_mtime, st.st_size, res)
     return res
 
 
@@ -710,17 +781,43 @@ def _node_created_at(node: dict[str, Any]) -> Any:
     return node.get("created_at") or node.get("createdAt") or ""
 
 
+_EPOCH_MS_CUTOFF = 1e11  # numbers above this are epoch milliseconds (1e11 s is year 5138)
+
+
+def parse_timestamp(value: Any) -> float | None:
+    """Parse a transcript/snapshot timestamp to epoch seconds, the one shared parser.
+
+    Accepts ISO-8601 strings (naive values are treated as UTC, not local time), and epoch numbers or
+    digit strings in seconds or milliseconds (> 1e11 is read as ms). Returns None when unparseable.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        num = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            num = float(text)
+        except ValueError:
+            try:
+                dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            except ValueError:
+                return None
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+    else:
+        return None
+    if not math.isfinite(num) or num <= 0:
+        return None
+    return num / 1000.0 if num > _EPOCH_MS_CUTOFF else num
+
+
 def _parse_iso_ts(value: Any) -> float | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        normalized = value.replace("Z", "+00:00")
-        return datetime.fromisoformat(normalized).timestamp()
-    except ValueError:
-        return None
-
-
-_EFFORT_SUFFIX_RE = re.compile(r"-(?:xhigh|high|medium|low|minimal)$")
+    """Backward-compatible alias of parse_timestamp."""
+    return parse_timestamp(value)
 
 
 def _models_match(ui_model: str, routed_model: str) -> bool:
@@ -731,18 +828,17 @@ def _models_match(ui_model: str, routed_model: str) -> bool:
         return True
     if u == r:
         return True
-    u_has_effort = bool(_EFFORT_SUFFIX_RE.search(u))
-    r_has_effort = bool(_EFFORT_SUFFIX_RE.search(r))
-    if not u_has_effort or not r_has_effort:
-        return _EFFORT_SUFFIX_RE.sub("", u) == _EFFORT_SUFFIX_RE.sub("", r)
+    u_base, u_effort = pc.split_effort_suffix(u)
+    r_base, r_effort = pc.split_effort_suffix(r)
+    if not u_effort or not r_effort:
+        return u_base == r_base
     return False
 
 
 def _classify_model_switch(prev_model: str, cur_model: str) -> str:
     """Classify a mid-session model change as tiered_backend, effort, orchestrator_handoff, or model_family."""
-    effort_re = re.compile(r"-(?:xhigh|high|medium|low|minimal)$", re.IGNORECASE)
-    p_base = effort_re.sub("", prev_model.lower())
-    c_base = effort_re.sub("", cur_model.lower())
+    p_base = pc.split_effort_suffix(prev_model.lower())[0]
+    c_base = pc.split_effort_suffix(cur_model.lower())[0]
     if p_base.removesuffix("-tiered") == c_base.removesuffix("-tiered") and (
         p_base.endswith("-tiered") != c_base.endswith("-tiered")
         or prev_model.removesuffix("-tiered") == cur_model.removesuffix("-tiered")
@@ -1080,12 +1176,18 @@ def _scan_transcript_totals_range(
     fallback_model: str = "",
 ) -> tuple[dict[str, Any], int]:
     """Scan complete JSONL lines from start_offset, returning (totals, consumed_byte_offset)."""
-    f_cost = float(seed_totals["session_cost_usd"]) if seed_totals else 0.0
-    f_save = float(seed_totals["session_savings_usd"]) if seed_totals else 0.0
-    f_pen = float(seed_totals["session_cold_penalty_usd"]) if seed_totals else 0.0
-    f_inp = int(seed_totals["total_inp"]) if seed_totals else 0
-    f_cached = int(seed_totals["total_cached"]) if seed_totals else 0
-    f_comp = int(seed_totals["compaction_count"]) if seed_totals else 0
+    seed = seed_totals or {}
+    f_cost = float(seed.get("session_cost_usd") or 0.0)
+    f_save = float(seed.get("session_savings_usd") or 0.0)
+    f_pen = float(seed.get("session_cold_penalty_usd") or 0.0)
+    f_inp = int(seed.get("total_inp") or 0)
+    f_cached = int(seed.get("total_cached") or 0)
+    f_comp = int(seed.get("compaction_count") or 0)
+    f_in_cost = float(seed.get("input_cost_usd") or 0.0)
+    f_uncached_in_cost = float(seed.get("uncached_input_cost_usd") or 0.0)
+    f_turns = int(seed.get("turn_count") or 0)
+    # The next planner turn cannot hit cache: session start, or first turn after a compaction.
+    cold_skip = bool(seed.get("cold_skip_pending")) if seed_totals else True
 
     consumed_offset = max(0, int(start_offset))
     with path.open("rb") as fh:
@@ -1118,19 +1220,27 @@ def _scan_transcript_totals_range(
                 and "resuming from a compaction" in str(node.get("content") or node.get("text") or "").lower()
             ):
                 f_comp += 1
+                cold_skip = True
             elif ntype == "PLANNER_RESPONSE":
-                pi = _safe_int(node.get("input_tokens"))
-                pc = _safe_int(node.get("cache_read_tokens"))
-                po = _safe_int(node.get("output_tokens"))
-                pm = str(node.get("model") or fallback_model or "")
-                tc, ts, _ = estimate_turn_cost(pm, pi, pc, po)
-                ir, cr, _, _ = _resolve_pricing(pm)
-                tp = round((pi * max(0.0, ir - cr)) / 1_000_000.0, 6) if (pc == 0 and pi >= _cache_min_floor(pm)) else 0.0
-                f_cost += tc
-                f_save += ts
-                f_pen += tp
-                f_inp += pi
-                f_cached += pc
+                p_inp = _safe_int(node.get("input_tokens"))
+                p_cached = _safe_int(node.get("cache_read_tokens"))
+                tcost = _turn_cost(
+                    str(node.get("model") or fallback_model or ""),
+                    p_inp,
+                    p_cached,
+                    _safe_int(node.get("output_tokens")),
+                    _node_cache_write_tokens(node),
+                    cold_penalty_eligible=not cold_skip,
+                )
+                cold_skip = False
+                f_cost += tcost.cost_usd
+                f_save += tcost.savings_usd
+                f_pen += tcost.cold_penalty_usd
+                f_in_cost += tcost.actual_in_cost_usd
+                f_uncached_in_cost += tcost.uncached_in_cost_usd
+                f_inp += p_inp
+                f_cached += p_cached
+                f_turns += 1
 
     return {
         "session_cost_usd": round(f_cost, 6),
@@ -1139,6 +1249,10 @@ def _scan_transcript_totals_range(
         "total_inp": f_inp,
         "total_cached": f_cached,
         "compaction_count": f_comp,
+        "input_cost_usd": round(f_in_cost, 6),
+        "uncached_input_cost_usd": round(f_uncached_in_cost, 6),
+        "turn_count": f_turns,
+        "cold_skip_pending": cold_skip,
     }, consumed_offset
 
 
@@ -1218,6 +1332,7 @@ def _walk_planner_turns(
     compaction_seen: bool,
     post_compaction_planner_nodes: list[dict[str, Any]],
     dynamic_prefix_suspected: bool,
+    window_starts_session: bool = False,
 ) -> _TurnWalk:
     """Per-turn cost, cache savings, cold-cache penalty, model switches, TPS, and cache-miss attribution."""
     idx = 0
@@ -1267,11 +1382,18 @@ def _walk_planner_turns(
         p_hit = round((p_cached / p_ctx) * 100.0, 1) if p_ctx > 0 else 0.0
         p_model = str(pn.get("model") or model_name or "")
         p_floor = _cache_min_floor(p_model)
-        t_cost, t_save, t_tier = estimate_turn_cost(p_model, p_inp, p_cached, p_out)
-        in_rate, cache_rate, _, _ = _resolve_pricing(p_model)
-        total_actual_in_cost += (p_inp * in_rate + p_cached * cache_rate) / 1_000_000.0
-        total_uncached_in_cost += ((p_inp + p_cached) * in_rate) / 1_000_000.0
-        t_penalty = round((p_inp * max(0.0, in_rate - cache_rate)) / 1_000_000.0, 6) if (p_cached == 0 and p_inp >= p_floor) else 0.0
+        is_first_post_compaction = pn is first_post_compaction_node
+        tcost = _turn_cost(
+            p_model,
+            p_inp,
+            p_cached,
+            p_out,
+            _node_cache_write_tokens(pn),
+            cold_penalty_eligible=not (is_first_post_compaction or (idx == 1 and window_starts_session)),
+        )
+        t_cost, t_save, t_tier, t_penalty = tcost.cost_usd, tcost.savings_usd, tcost.tier, tcost.cold_penalty_usd
+        total_actual_in_cost += tcost.actual_in_cost_usd
+        total_uncached_in_cost += tcost.uncached_in_cost_usd
         session_cost += t_cost
         session_savings += t_save
         session_cold_penalty += t_penalty
@@ -1339,7 +1461,6 @@ def _walk_planner_turns(
             t_gap = round(cur_ts - prev_ts, 1)
         prev_ts = cur_ts if cur_ts is not None else prev_ts
 
-        is_first_post_compaction = pn is first_post_compaction_node
         if (
             not is_first_post_compaction
             and prev_cached is not None
@@ -1665,6 +1786,7 @@ class _TailScan:
     truncated_scan: Any
     ui_models_rev: Any
     malformed_lines: int = 0
+    compaction_node: dict[str, Any] | None = None
 
 
 def _scan_recent_nodes(
@@ -1679,6 +1801,7 @@ def _scan_recent_nodes(
     scanned = 0
     compaction_count = 0
     compaction_seen = False
+    compaction_node: dict[str, Any] | None = None
     post_compaction_planner_nodes: list[dict[str, Any]] = []
     pre_compaction_node: dict[str, Any] | None = None
     image_attachment_count = 0
@@ -1788,6 +1911,8 @@ def _scan_recent_nodes(
         if is_compaction_node:
             compaction_count += 1
             compaction_seen = True
+            if compaction_node is None:
+                compaction_node = node
             react_streak_open = False
 
         if (
@@ -1810,7 +1935,15 @@ def _scan_recent_nodes(
                         elif tc_name == "invoke_subagent":
                             saw_invoke_subagent = True
                             if not saw_user_turn and not saw_kill_all_in_window:
-                                invoke_subagent_in_window += 1
+                                tc_args = tc.get("args") or tc.get("arguments") or {}
+                                ws_mode = ""
+                                sub_type = ""
+                                if isinstance(tc_args, dict):
+                                    ws_mode = str(tc_args.get("Workspace") or tc_args.get("workspace") or "").strip().strip('"').lower()
+                                    sub_type = str(tc_args.get("TypeName") or tc_args.get("type_name") or "").strip().strip('"').lower()
+                                # Isolated workspaces (share/branch) and read-only research subagents cannot collide on file writes.
+                                if ws_mode not in ("share", "branch") and sub_type != "research":
+                                    invoke_subagent_in_window += 1
                         elif tc_name == "manage_subagents":
                             tc_args = tc.get("args") or tc.get("arguments") or {}
                             if isinstance(tc_args, dict) and str(tc_args.get("Action") or "").lower() == "kill_all":
@@ -1862,6 +1995,7 @@ def _scan_recent_nodes(
         truncated_scan=truncated_scan,
         ui_models_rev=ui_models_rev,
         malformed_lines=iter_stats.get("malformed", 0),
+        compaction_node=compaction_node,
     )
 
 
@@ -1923,14 +2057,16 @@ def _build_core_alerts(
                 db_path=db_path,
             )
             if use_cooldowns
-            else {"show_120k": warn_tokens <= total_context < eof_tokens, "show_140k": total_context >= eof_tokens}
+            else tl.milestone_flags(total_context, warn_tokens=warn_tokens, eof_tokens=eof_tokens, urgent_tokens=urgent_tokens)
         )
+        # The EOF-chunking advisory and the "plan a compact" warn milestone are independent: on large
+        # ceilings (512K/1M) EOF (<=140K) fires long before warn (60% of ceiling).
         if milestones.get("show_140k"):
             alerts.append(
                 f"Context at {total_context:,} tokens (>={eof_tokens // 1000}K). Chunk any write_file >150 lines into smaller "
                 "write_file + edit_file steps to avoid 90s 'unexpected EOF' retry loops."
             )
-        elif milestones.get("show_120k"):
+        if milestones.get("show_120k"):
             alerts.append(
                 f"Context at {total_context:,} tokens. Plan a /compact <focus> or clean handoff before {urgent_tokens // 1000}K (use /btw for side lookups)."
             )
@@ -2070,10 +2206,13 @@ def _load_session_totals(
     try:
         st = path.stat()
         prev_state = tl.get_session_prefix_state(resolved_conv_id, db_path=db_path)
+        if prev_state is not None and prev_state.get("totals_version") != tl.SESSION_TOTALS_VERSION:
+            prev_state = None  # row from an older schema lacks newer totals: rebuild once from offset 0
         if (
             prev_state is not None
             and prev_state["file_size"] == st.st_size
             and prev_state["mtime_ns"] == st.st_mtime_ns
+            and prev_state["inode"] == st.st_ino
         ):
             return prev_state
         if (
@@ -2127,6 +2266,23 @@ def _compaction_metrics(
     return post_tokens, pre_tokens, delta_tokens
 
 
+def _compaction_event_key(
+    compaction_node: dict[str, Any] | None,
+    pre_compaction_node: dict[str, Any] | None,
+) -> str:
+    """Stable id for the latest compaction (survives the tail window sliding), "" when none is visible."""
+    for node in (compaction_node, pre_compaction_node):
+        if not node:
+            continue
+        for key in ("step_index", "stepIndex", "id", "uuid"):
+            if node.get(key) not in (None, ""):
+                return f"{key}:{node.get(key)}"
+        ts = parse_timestamp(_node_created_at(node))
+        if ts is not None:
+            return f"ts:{ts:.3f}"
+    return ""
+
+
 def _burn_rate(recent_turns: list[dict[str, Any]], latest_turn_cost: float) -> tuple[float, float, float]:
     """(tokens/min, USD/hour, anomaly multiplier vs. average well-cached turn) over the last 10 turns."""
     tokens_per_min = 0.0
@@ -2139,8 +2295,9 @@ def _burn_rate(recent_turns: list[dict[str, Any]], latest_turn_cost: float) -> t
     t1 = _parse_iso_ts(window[-1].get("created_at"))
     if t0 is not None and t1 is not None and t1 > t0:
         elapsed_min = max(1.0 / 60.0, (t1 - t0) / 60.0)
-        win_toks = sum(int(t["input_tokens"]) + int(t["output_tokens"]) for t in window)
-        win_cost = sum(float(t["cost_usd"]) for t in window)
+        # N timestamps bound N-1 gaps: the first turn's spend happened before t0, so it is excluded.
+        win_toks = sum(int(t["input_tokens"]) + int(t["output_tokens"]) for t in window[1:])
+        win_cost = sum(float(t["cost_usd"]) for t in window[1:])
         tokens_per_min = round(win_toks / elapsed_min, 1)
         cost_per_hour = round((win_cost / elapsed_min) * 60.0, 3)
         cached_costs = [float(t["cost_usd"]) for t in recent_turns if float(t["cache_hit_pct"]) >= 50.0]
@@ -2421,6 +2578,7 @@ def analyze_transcript(
         compaction_seen=compaction_seen,
         post_compaction_planner_nodes=post_compaction_planner_nodes,
         dynamic_prefix_suspected=dynamic_prefix_suspected,
+        window_starts_session=not truncated_scan,
     )
     cache_miss_attribution = _tw.cache_miss_attribution
     chrono_nodes = _tw.chrono_nodes
@@ -2465,6 +2623,7 @@ def analyze_transcript(
     if _scan.malformed_lines >= 2:
         degraded.append("malformed_lines")
     cached_tot_applied = False
+    session_turn_count = len(planner_nodes)
     if truncated_scan and resolved_conv_id and not hook_mode:
         cached_tot = _load_session_totals(path, resolved_conv_id, model_name, db_path, degraded)
         if cached_tot is not None:
@@ -2474,6 +2633,9 @@ def analyze_transcript(
             session_cold_penalty = cached_tot["session_cold_penalty_usd"]
             total_session_inp = cached_tot["total_inp"]
             total_session_cached = cached_tot["total_cached"]
+            total_actual_in_cost = float(cached_tot.get("input_cost_usd") or 0.0)
+            total_uncached_in_cost = float(cached_tot.get("uncached_input_cost_usd") or 0.0)
+            session_turn_count = max(session_turn_count, int(cached_tot.get("turn_count") or 0))
             compaction_count = max(compaction_count, cached_tot["compaction_count"])
 
     if use_cooldowns and compaction_seen and compaction_count > 0 and resolved_conv_id:
@@ -2543,16 +2705,8 @@ def analyze_transcript(
     latest_turn_ts = _parse_iso_ts(latest_created_at)
     total_session_ctx = total_session_inp + total_session_cached
     session_cache_hit_pct = round((total_session_cached / total_session_ctx) * 100.0, 1) if total_session_ctx > 0 else 0.0
-    if cached_tot_applied:
-        full_in_base = session_cost + session_savings
-        if full_in_base > 0:
-            effective_cache_hit_pct = round(max(0.0, (session_savings / full_in_base) * 100.0), 1)
-        else:
-            effective_cache_hit_pct = session_cache_hit_pct
-    elif total_uncached_in_cost > 0:
-        effective_cache_hit_pct = round(max(0.0, (1.0 - (total_actual_in_cost / total_uncached_in_cost)) * 100.0), 1)
-    else:
-        effective_cache_hit_pct = session_cache_hit_pct
+    # One formula for the tail window and for cached whole-session totals (input-side cost only).
+    effective_cache_hit_pct = _effective_cache_hit_pct(total_actual_in_cost, total_uncached_in_cost, session_cache_hit_pct)
     if (
         not compaction_pending_turn
         and total_session_ctx >= 50_000
@@ -2702,6 +2856,7 @@ def analyze_transcript(
         "title": ann_title or _extract_conversation_title(path),
         "path": str(path),
         "has_planner_data": True,
+        "turn_count": session_turn_count,
         "model": model_name,
         "pricing_tier": pricing_tier,
         "thinking_level": _extract_thinking_level(model_name),
@@ -2759,7 +2914,7 @@ def analyze_transcript(
         "swarm_stopped_count": subagent_rollup.get("swarm_stopped_count", 0),
         "inter_turn_gap_seconds": gap_seconds,
         "learned_gap_threshold_s": gap_threshold,
-        "cache_ttl_cliff_s": 300,
+        "cache_ttl_cliff_s": int(max(float(DEFAULT_CACHE_TTL_CLIFF_S), float(gap_threshold))),
         "latest_turn_created_at": latest_created_at,
         "latest_turn_ts": latest_turn_ts,
         "zero_cache_streak": zero_cache_streak,
@@ -2785,6 +2940,7 @@ def analyze_transcript(
         "compaction_detected": compaction_seen,
         "compaction_pending_turn": compaction_pending_turn,
         "compaction_count": compaction_count,
+        "compaction_event_key": _compaction_event_key(_scan.compaction_node, pre_compaction_node),
         "pre_compaction_tokens": pre_compaction_tokens,
         "post_compaction_tokens": post_compaction_tokens,
         "compaction_delta_tokens": compaction_delta_tokens,
@@ -2939,85 +3095,86 @@ def write_pattern_state(
     target = state_file or pattern_state_path()
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    existing: dict[str, Any] = {}
-    try:
-        if target.is_file() and not target.is_symlink():
-            loaded = json.loads(target.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(loaded, dict):
-                existing = loaded
-    except Exception:
-        existing = {}
+    with sl.file_lock(str(target) + ".lock"):
+        existing: dict[str, Any] = {}
+        try:
+            if target.is_file() and not target.is_symlink():
+                loaded = json.loads(target.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, dict):
+                    existing = loaded
+        except Exception:
+            existing = {}
 
-    convs = existing.get("conversations")
-    if not isinstance(convs, dict):
-        convs = {}
+        convs = existing.get("conversations")
+        if not isinstance(convs, dict):
+            convs = {}
 
-    now_ts = round(time.time(), 3)
-    cma = metrics.get("cache_miss_attribution") if isinstance(metrics.get("cache_miss_attribution"), dict) else {}
-    troi = metrics.get("tool_roi_summary") if isinstance(metrics.get("tool_roi_summary"), dict) else {}
-    crot = metrics.get("context_rot") if isinstance(metrics.get("context_rot"), dict) else {}
-    convs[conv_id] = {
-        "conversation_id": conv_id,
-        "orchestration_pattern": metrics.get("orchestration_pattern", "single_agent"),
-        "anomalies": list(metrics.get("anomalies") or []),
-        "react_error_streak": _safe_int(metrics.get("react_error_streak")),
-        "concurrent_subagents": _safe_int(metrics.get("concurrent_subagents")),
-        "swarm_pingpong": bool(metrics.get("swarm_pingpong")),
-        "cache_miss_cause": cma.get("cause"),
-        "zero_cache_streak": _safe_int(metrics.get("zero_cache_streak")),
-        "thrashing_detected": bool(troi.get("thrashing_detected")),
-        "context_rot_pct": _safe_float(crot.get("pct")),
-        "tool_output_ratio_pct": _safe_float(crot.get("tool_output_ratio_pct")),
-        "ruler_risk": str(crot.get("ruler_risk") or "low"),
-        "model": str(metrics.get("model") or ""),
-        "thinking_level": str(metrics.get("thinking_level") or ""),
-        "total_context_tokens": _safe_int(metrics.get("total_context_tokens")),
-        "cache_hit_pct": _safe_float(metrics.get("cache_hit_pct")),
-        "model_tiering_advisory": str(metrics.get("model_tiering_advisory") or ""),
-        "swarm_title": str(metrics.get("swarm_title") or ""),
-        "swarm_member_count": _safe_int(metrics.get("swarm_member_count")),
-        "swarm_active_count": _safe_int(metrics.get("swarm_active_count")),
-        "swarm_waiting_count": _safe_int(metrics.get("swarm_waiting_count")),
-        "swarm_killed_count": _safe_int(metrics.get("swarm_killed_count")),
-        "swarm_stopped_count": _safe_int(metrics.get("swarm_stopped_count")),
-        "swarm_roster": [
-            {
-                "conversation_id": str(s.get("conversation_id") or ""),
-                "name": str(s.get("name") or ""),
-                "role": str(s.get("role") or "worker"),
-                "kind": str(s.get("kind") or "subagent"),
-                "status": str(s.get("status") or ""),
-                "phase": str(s.get("phase") or ""),
-                "wake_mode": str(s.get("wake_mode") or ""),
-                "workspace_mode": str(s.get("workspace_mode") or "inherit"),
-                "model": str(s.get("model") or ""),
-                "turns": _safe_int(s.get("turns")),
-                "tokens": _safe_int(s.get("tokens")),
-                "cost_usd": _safe_float(s.get("cost_usd")),
-                "killed": bool(s.get("killed")),
-                "waiting": bool(s.get("waiting")),
-            }
-            for s in (metrics.get("subagents") or [])
-            if isinstance(s, dict)
-        ],
-        "updated_at": now_ts,
-    }
-    if len(convs) > 20:
-        sorted_items = sorted(
-            convs.items(),
-            key=lambda kv: _safe_float(kv[1].get("updated_at")) if isinstance(kv[1], dict) else 0.0,
-            reverse=True,
-        )[:20]
-        convs = dict(sorted_items)
+        now_ts = round(time.time(), 3)
+        cma = metrics.get("cache_miss_attribution") if isinstance(metrics.get("cache_miss_attribution"), dict) else {}
+        troi = metrics.get("tool_roi_summary") if isinstance(metrics.get("tool_roi_summary"), dict) else {}
+        crot = metrics.get("context_rot") if isinstance(metrics.get("context_rot"), dict) else {}
+        convs[conv_id] = {
+            "conversation_id": conv_id,
+            "orchestration_pattern": metrics.get("orchestration_pattern", "single_agent"),
+            "anomalies": list(metrics.get("anomalies") or []),
+            "react_error_streak": _safe_int(metrics.get("react_error_streak")),
+            "concurrent_subagents": _safe_int(metrics.get("concurrent_subagents")),
+            "swarm_pingpong": bool(metrics.get("swarm_pingpong")),
+            "cache_miss_cause": cma.get("cause"),
+            "zero_cache_streak": _safe_int(metrics.get("zero_cache_streak")),
+            "thrashing_detected": bool(troi.get("thrashing_detected")),
+            "context_rot_pct": _safe_float(crot.get("pct")),
+            "tool_output_ratio_pct": _safe_float(crot.get("tool_output_ratio_pct")),
+            "ruler_risk": str(crot.get("ruler_risk") or "low"),
+            "model": str(metrics.get("model") or ""),
+            "thinking_level": str(metrics.get("thinking_level") or ""),
+            "total_context_tokens": _safe_int(metrics.get("total_context_tokens")),
+            "cache_hit_pct": _safe_float(metrics.get("cache_hit_pct")),
+            "model_tiering_advisory": str(metrics.get("model_tiering_advisory") or ""),
+            "swarm_title": str(metrics.get("swarm_title") or ""),
+            "swarm_member_count": _safe_int(metrics.get("swarm_member_count")),
+            "swarm_active_count": _safe_int(metrics.get("swarm_active_count")),
+            "swarm_waiting_count": _safe_int(metrics.get("swarm_waiting_count")),
+            "swarm_killed_count": _safe_int(metrics.get("swarm_killed_count")),
+            "swarm_stopped_count": _safe_int(metrics.get("swarm_stopped_count")),
+            "swarm_roster": [
+                {
+                    "conversation_id": str(s.get("conversation_id") or ""),
+                    "name": str(s.get("name") or ""),
+                    "role": str(s.get("role") or "worker"),
+                    "kind": str(s.get("kind") or "subagent"),
+                    "status": str(s.get("status") or ""),
+                    "phase": str(s.get("phase") or ""),
+                    "wake_mode": str(s.get("wake_mode") or ""),
+                    "workspace_mode": str(s.get("workspace_mode") or "inherit"),
+                    "model": str(s.get("model") or ""),
+                    "turns": _safe_int(s.get("turns")),
+                    "tokens": _safe_int(s.get("tokens")),
+                    "cost_usd": _safe_float(s.get("cost_usd")),
+                    "killed": bool(s.get("killed")),
+                    "waiting": bool(s.get("waiting")),
+                }
+                for s in (metrics.get("subagents") or [])
+                if isinstance(s, dict)
+            ],
+            "updated_at": now_ts,
+        }
+        if len(convs) > 20:
+            sorted_items = sorted(
+                convs.items(),
+                key=lambda kv: _safe_float(kv[1].get("updated_at")) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )[:20]
+            convs = dict(sorted_items)
 
-    payload = {
-        "updated_at": now_ts,
-        "latest_conversation_id": conv_id,
-        "conversations": convs,
-    }
-    if not _atomic_write_json(target, payload, prefix=".cg_pattern_", indent=2):
-        return None
-    return target
+        payload = {
+            "updated_at": now_ts,
+            "latest_conversation_id": conv_id,
+            "conversations": convs,
+        }
+        if not _atomic_write_json(target, payload, prefix=".cg_pattern_", indent=2):
+            return None
+        return target
 
 
 _LEDGER_TTL_S = sl._LEDGER_TTL_S
@@ -3051,6 +3208,10 @@ def is_killed_subagent(conversation_id: str | None, ledger_file: Path | None = N
 
 
 _SUBAGENT_ID_RE = re.compile(r'\\?"(?:conversationId|conversation_id)\\?"\s*:\s*\\?"([a-zA-Z0-9_-]{6,})\\?"')
+_SUBAGENT_SENDER_RE = re.compile(
+    r"\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?![/\w-])",
+    re.IGNORECASE,
+)
 
 
 def has_swarm_members_file(
@@ -3075,11 +3236,18 @@ def has_swarm_members_file(
         return False
 
 
-def _classify_member_status(s_info: dict[str, Any] | None, *, is_killed: bool) -> tuple[str, bool]:
-    """Return normalized (status, is_waiting) where status is working|waiting|killed|stopped."""
+def _classify_member_status(
+    s_info: dict[str, Any] | None,
+    *,
+    is_killed: bool,
+    is_finished: bool = False,
+) -> tuple[str, bool]:
+    """Return normalized (status, is_waiting) where status is working|waiting|killed|stopped|finished."""
     if is_killed:
         return "killed", False
     if not s_info:
+        if is_finished:
+            return "finished", False
         return "working", False
     phase = str(s_info.get("phase") or "").strip().upper()
     desired = str(s_info.get("desired_state") or "").strip().upper()
@@ -3105,6 +3273,7 @@ def _is_colliding_subagent(s: dict[str, Any]) -> bool:
         )
     return (
         str(s.get("status") or "working").strip().lower() == "working"
+        and str(s.get("phase") or "RUNNING").strip().upper() != "DONE"
         and str(s.get("workspace_mode") or "inherit").strip().lower() == "inherit"
     )
 
@@ -3187,12 +3356,91 @@ def extract_swarm_members_from_transcript(
     return swarm_title, by_cid
 
 
+def extract_swarm_board_stats(
+    transcript_path: str | Path | None = None,
+    conversation_id: str | None = None,
+) -> dict[str, Any]:
+    """Read sibling .system_generated/swarm/board.jsonl for message count and latest activity timestamp."""
+    empty = {
+        "board_message_count": 0,
+        "board_last_ts": "",
+        "board_agents": [],
+        "board_agent_counts": {},
+        "board_events": [],
+    }
+    path = find_transcript_path(
+        conversation_id=conversation_id,
+        transcript_path=str(transcript_path) if transcript_path else None,
+    )
+    if path is None or len(path.parents) < 2:
+        return empty
+    swarm_dir = path.parents[1] / "swarm"
+    board_file = swarm_dir / "board.jsonl"
+    if swarm_dir.is_symlink() or board_file.is_symlink() or not board_file.is_file():
+        return empty
+    try:
+        resolved_parent = path.parents[1].resolve()
+        resolved_board = board_file.resolve()
+        if not resolved_board.is_relative_to(resolved_parent):
+            return empty
+    except OSError:
+        return empty
+
+    msg_count = 0
+    last_ts = ""
+    agents: list[str] = []
+    seen_agents: set[str] = set()
+    agent_counts: dict[str, int] = {}
+    board_events: list[tuple[float, str]] = []
+    try:
+        with resolved_board.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= 5000:
+                    break
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                msg_count += 1
+                ts = str(rec.get("time") or rec.get("timestamp") or "")
+                if ts:
+                    last_ts = ts
+                ag = str(rec.get("agent") or "").strip()
+                if ag:
+                    agent_counts[ag] = agent_counts.get(ag, 0) + 1
+                    if ag not in seen_agents:
+                        seen_agents.add(ag)
+                        agents.append(ag)
+                    if ts:
+                        ts_epoch = _parse_iso_ts(ts) or 0.0
+                        if ts_epoch > 0:
+                            board_events.append((ts_epoch, ag))
+    except OSError:
+        return empty
+    return {
+        "board_message_count": msg_count,
+        "board_last_ts": last_ts,
+        "board_agents": agents,
+        "board_agent_counts": agent_counts,
+        "board_events": board_events,
+    }
+
+
 def summarize_swarm_roster_lightweight(
     transcript_path: str | Path | None = None,
     conversation_id: str | None = None,
 ) -> dict[str, Any]:
     """Read only sibling .system_generated/swarm/members.json without scanning child transcripts."""
     swarm_title, swarm_members = extract_swarm_members_from_transcript(
+        transcript_path=transcript_path,
+        conversation_id=conversation_id,
+    )
+    board_stats = extract_swarm_board_stats(
         transcript_path=transcript_path,
         conversation_id=conversation_id,
     )
@@ -3209,6 +3457,8 @@ def summarize_swarm_roster_lightweight(
             "swarm_waiting_count": 0,
             "swarm_killed_count": 0,
             "swarm_stopped_count": 0,
+            "swarm_board_messages": board_stats["board_message_count"],
+            "swarm_board_last_ts": board_stats["board_last_ts"],
         }
 
     subagents: list[dict[str, Any]] = []
@@ -3310,7 +3560,8 @@ def extract_subagent_ids_from_transcript(
     transcript_path: str | Path | None = None,
     conversation_id: str | None = None,
     *,
-    max_nodes: int = 400,
+    max_nodes: int = 4000,
+    swarm_members: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
     """Scan parent transcript.jsonl and .system_generated/swarm/members.json for child conversation IDs."""
     path = find_transcript_path(
@@ -3322,10 +3573,11 @@ def extract_subagent_ids_from_transcript(
 
     found: list[str] = []
     seen: set[str] = set()
-    _, swarm_members = extract_swarm_members_from_transcript(
-        transcript_path=path,
-        conversation_id=conversation_id,
-    )
+    if swarm_members is None:
+        _, swarm_members = extract_swarm_members_from_transcript(
+            transcript_path=path,
+            conversation_id=conversation_id,
+        )
     for cid in swarm_members:
         if cid != conversation_id and cid not in seen:
             seen.add(cid)
@@ -3334,15 +3586,82 @@ def extract_subagent_ids_from_transcript(
     scanned = 0
     for node in iter_jsonl_backward(path):
         scanned += 1
-        raw_str = json.dumps(node, ensure_ascii=True)
-        if "invoke_subagent" in raw_str or "manage_subagents" in raw_str or "swarm" in raw_str or "sender=" in raw_str:
-            for match in _SUBAGENT_ID_RE.findall(raw_str):
-                if match != conversation_id and match not in seen:
-                    seen.add(match)
-                    found.append(match)
+        ntype = str(node.get("type") or "")
+        if ntype in ("SYSTEM_MESSAGE", "USER_INPUT"):
+            content = node.get("content") or node.get("text") or ""
+            raw_txt = content if isinstance(content, str) else json.dumps(content, ensure_ascii=True)
+            if "sender=" in raw_txt:
+                for match in _SUBAGENT_SENDER_RE.findall(raw_txt):
+                    if match != conversation_id and match not in seen:
+                        seen.add(match)
+                        found.append(match)
+        elif ntype != "USER_EXPLICIT":
+            raw_str = json.dumps(node, ensure_ascii=True)
+            if (
+                "invoke_subagent" in raw_str
+                or "manage_subagents" in raw_str
+                or "Created the following subagent" in raw_str
+            ):
+                for match in _SUBAGENT_ID_RE.findall(raw_str):
+                    if match != conversation_id and match not in seen:
+                        seen.add(match)
+                        found.append(match)
         if scanned >= max_nodes:
             break
     return found
+
+
+def extract_subagent_roles_from_transcript(
+    transcript_path: str | Path | None = None,
+    conversation_id: str | None = None,
+    *,
+    max_nodes: int = 4000,
+) -> dict[str, dict[str, str]]:
+    """Pair invoke_subagent toolCalls (Role, TypeName) with Created-subagent conversationIds."""
+    path = find_transcript_path(
+        conversation_id=conversation_id,
+        transcript_path=str(transcript_path) if transcript_path else None,
+    )
+    if path is None:
+        return {}
+    tail_rev: list[dict[str, Any]] = []
+    for idx, node in enumerate(iter_jsonl_backward(path)):
+        if idx >= max_nodes:
+            break
+        tail_rev.append(node)
+    roles: dict[str, dict[str, str]] = {}
+    pending: list[dict[str, str]] = []
+    for node in reversed(tail_rev):
+        ntype = str(node.get("type") or "")
+        if ntype == "PLANNER_RESPONSE":
+            raw_tcs = node.get("toolCalls") or node.get("tool_calls") or []
+            for tc in raw_tcs if isinstance(raw_tcs, list) else []:
+                if not isinstance(tc, dict):
+                    continue
+                if str(tc.get("name") or "") == "invoke_subagent":
+                    args = tc.get("arguments") or tc.get("args") or {}
+                    if isinstance(args, str):
+                        try:
+                            args = json.loads(args)
+                        except Exception:
+                            args = {}
+                    if isinstance(args, dict):
+                        pending.append(
+                            {
+                                "role": str(args.get("Role") or args.get("role") or "").strip(),
+                                "type_name": str(args.get("TypeName") or args.get("type_name") or "").strip(),
+                            }
+                        )
+        elif ntype in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
+            raw_txt = node.get("text") or node.get("content") or ""
+            txt = raw_txt if isinstance(raw_txt, str) else json.dumps(raw_txt, ensure_ascii=True)
+            if "Created the following subagent" in txt or "conversationId" in txt:
+                for match in _SUBAGENT_ID_RE.findall(txt):
+                    if match != conversation_id and match not in roles:
+                        meta = pending.pop(0) if pending else {"role": "", "type_name": ""}
+                        if meta.get("role") or meta.get("type_name"):
+                            roles[match] = meta
+    return roles
 
 
 def summarize_subagents_rollup(
@@ -3352,13 +3671,23 @@ def summarize_subagents_rollup(
     max_subagents: int = 24,
 ) -> dict[str, Any]:
     """Aggregate turn count and estimated USD cost across child subagent and swarm worker transcripts."""
+    try:
+        import worker_health as _wh
+    except Exception:
+        _wh = None
+
     swarm_title, swarm_members = extract_swarm_members_from_transcript(
+        transcript_path=transcript_path,
+        conversation_id=conversation_id,
+    )
+    board_stats = extract_swarm_board_stats(
         transcript_path=transcript_path,
         conversation_id=conversation_id,
     )
     child_ids = extract_subagent_ids_from_transcript(
         transcript_path=transcript_path,
         conversation_id=conversation_id,
+        swarm_members=swarm_members,
     )[:max_subagents]
     if not child_ids:
         return {
@@ -3373,7 +3702,20 @@ def summarize_subagents_rollup(
             "swarm_waiting_count": 0,
             "swarm_killed_count": 0,
             "swarm_stopped_count": 0,
+            "swarm_board_messages": board_stats["board_message_count"],
+            "swarm_board_last_ts": board_stats["board_last_ts"],
         }
+
+    subagent_roles = (
+        extract_subagent_roles_from_transcript(
+            transcript_path=transcript_path,
+            conversation_id=conversation_id,
+        )
+        if any(cid not in swarm_members for cid in child_ids)
+        else {}
+    )
+    board_agent_counts = board_stats.get("board_agent_counts") or {}
+    now_ts = time.time()
 
     count = 0
     turns = 0
@@ -3382,6 +3724,7 @@ def summarize_subagents_rollup(
     subagents: list[dict[str, Any]] = []
     for cid in child_ids:
         s_info = swarm_members.get(cid)
+        r_info = subagent_roles.get(cid) or {}
         cpath = find_transcript_path(conversation_id=cid, auto_discover=False)
         c_turns = 0
         c_tokens = 0
@@ -3391,11 +3734,14 @@ def summarize_subagents_rollup(
         latest_model = ""
         c_sigs: list[str] = []
         c_errors = 0
+        c_nodes_rev: list[dict[str, Any]] = []
         if cpath is not None:
             for n_idx, node in enumerate(iter_jsonl_backward(cpath)):
-                if n_idx >= 120:
+                if n_idx >= 2000:
                     break
-                if node.get("type") == "PLANNER_RESPONSE":
+                c_nodes_rev.append(node)
+                ntype = str(node.get("type") or "")
+                if ntype == "PLANNER_RESPONSE":
                     c_turns += 1
                     p_model = str(node.get("model") or "")
                     p_inp = _safe_int(node.get("input_tokens"))
@@ -3410,10 +3756,13 @@ def summarize_subagents_rollup(
                         sig = _tool_signature(node)
                         if sig:
                             c_sigs.append(sig)
-                        if _is_tool_failure_node(node, str(node.get("text") or "")):
-                            c_errors += 1
                     t_cost, _, _ = estimate_turn_cost(p_model, p_inp, p_cached, p_out)
                     c_cost += t_cost
+                elif ntype in ("TOOL_RESULT", "TOOL_RESPONSE", "GENERIC", "ERROR_MESSAGE"):
+                    raw_txt = node.get("text") or node.get("content") or node.get("error") or ""
+                    ntxt = raw_txt if isinstance(raw_txt, str) else json.dumps(raw_txt, ensure_ascii=True)
+                    if ntype == "ERROR_MESSAGE" or _is_tool_failure_node(node, ntxt):
+                        c_errors += 1
         if c_turns > 0 or s_info is not None:
             count += 1
             turns += c_turns
@@ -3427,17 +3776,44 @@ def summarize_subagents_rollup(
                     or str(s_info.get("desired_state") or "").upper() == "KILLED"
                 )
             )
-            status, is_waiting = _classify_member_status(s_info, is_killed=is_killed)
+            is_finished = (
+                s_info is None
+                and not is_killed
+                and _wh is not None
+                and bool(c_nodes_rev)
+                and _wh.worker_finished(list(reversed(c_nodes_rev)))
+            )
+            status, is_waiting = _classify_member_status(s_info, is_killed=is_killed, is_finished=is_finished)
             member_model = (s_info.get("model") if s_info else "") or latest_model
+            last_active_age_s: int | None = None
+            if c_nodes_rev:
+                last_node_ts = _parse_iso_ts(c_nodes_rev[0].get("created_at") or c_nodes_rev[0].get("createdAt")) or 0.0
+                if last_node_ts > 0:
+                    last_active_age_s = max(0, int(now_ts - last_node_ts))
+            if last_active_age_s is None and cpath is not None:
+                try:
+                    last_active_age_s = max(0, int(now_ts - cpath.stat().st_mtime))
+                except OSError:
+                    pass
+            member_name = s_info["name"] if s_info else (r_info.get("role") or "")
+            member_role = s_info["role"] if s_info else (r_info.get("type_name") or "subagent")
             subagents.append(
                 {
                     "conversation_id": cid,
-                    "name": s_info["name"] if s_info else "",
-                    "role": s_info["role"] if s_info else "subagent",
+                    "name": member_name,
+                    "role": member_role,
                     "kind": "swarm" if s_info else "subagent",
                     "status": status,
-                    "phase": s_info.get("phase", "") if s_info else ("KILLED" if is_killed else "RUNNING"),
-                    "wake_mode": s_info.get("wake_mode", "") if s_info else ("working" if not is_killed else ""),
+                    "phase": (
+                        s_info.get("phase", "")
+                        if s_info
+                        else ("KILLED" if is_killed else ("DONE" if is_finished else "RUNNING"))
+                    ),
+                    "wake_mode": (
+                        s_info.get("wake_mode", "")
+                        if s_info
+                        else ("working" if (not is_killed and not is_finished) else "")
+                    ),
                     "workspace_mode": s_info.get("workspace_mode", "inherit") if s_info else "inherit",
                     "turns": c_turns,
                     "tokens": c_tokens,
@@ -3449,6 +3825,8 @@ def summarize_subagents_rollup(
                     "thrashing": any(c_sigs.count(s) >= 3 for s in set(c_sigs)),
                     "error_turns": c_errors,
                     "model": member_model,
+                    "last_active_age_s": last_active_age_s,
+                    "board_post_count": _safe_int(board_agent_counts.get(member_name)) if s_info else 0,
                 }
             )
 
@@ -3461,6 +3839,8 @@ def summarize_subagents_rollup(
         "subagents": subagents,
         "swarm_title": swarm_title,
         "swarm_member_count": len(swarm_members),
+        "swarm_board_messages": board_stats["board_message_count"],
+        "swarm_board_last_ts": board_stats["board_last_ts"],
         **counts,
     }
 
@@ -3569,9 +3949,10 @@ def compute_top_context_eaters(
                     raw_path = targs.get("Path") or targs.get("AbsolutePath") or targs.get("file_path") or targs.get("TargetFile")
                     raw_cmd = targs.get("CommandLine") or targs.get("command")
                     if raw_path:
-                        target = Path(str(raw_path)).name
+                        cleaned_path = str(raw_path).strip().strip("\"'")
+                        target = Path(cleaned_path).name if cleaned_path else ""
                     elif raw_cmd:
-                        cmd_s = " ".join(str(raw_cmd).split())
+                        cmd_s = " ".join(str(raw_cmd).replace("\\n", " ").replace("\\t", " ").split())
                         target = cmd_s[:42] + ("…" if len(cmd_s) > 42 else "")
                 label = f"{tname}: {target}" if target else tname
                 pending_calls.append((tname, label))

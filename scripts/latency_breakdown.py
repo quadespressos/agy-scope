@@ -1,17 +1,18 @@
 """Latency breakdown and model-capacity (HTTP 503) tracking from transcript.jsonl.
 
-Stdlib only. Pure functions over parsed nodes so they are easy to test.
+Stdlib only (plus transcript_metrics for the shared tail reader and timestamp parser).
+Pure functions over parsed nodes so they are easy to test.
 """
 
 from __future__ import annotations
 
-import json
 import re
 import time
 from collections import Counter
-from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+import transcript_metrics as tm
 
 _CAPACITY_RE = re.compile(r"No capacity available for model ([\w.\-]+)")
 _HTTP_RE = re.compile(r"HTTP (\d{3})")
@@ -27,6 +28,7 @@ CAPACITY_WARN_COUNT = 3
 
 _CATEGORY = {
     "PLANNER_RESPONSE": "model_thinking",
+    "USER_EXPLICIT": "model_thinking",
     "GENERIC": "tool_time",
     "ERROR_MESSAGE": "error_retry",
     "SYSTEM_MESSAGE": "system",
@@ -34,31 +36,29 @@ _CATEGORY = {
 
 
 def _parse_ts(value: Any) -> float | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+    """Epoch seconds for an ISO/epoch timestamp (naive ISO is UTC); see transcript_metrics.parse_timestamp."""
+    return tm.parse_timestamp(value)
 
 
 def load_nodes(path: str | Path, *, max_lines: int = 20000) -> list[dict[str, Any]]:
-    """Load up to the most recent max_lines JSON objects from a transcript."""
-    from collections import deque
+    """Load up to the most recent max_lines JSON objects from a transcript, oldest first.
 
+    Reads backward from EOF in bounded chunks, so a small max_lines on a huge transcript stays cheap.
+    """
     nodes: list[dict[str, Any]] = []
+    if max_lines <= 0:
+        return nodes
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            recent_lines = deque(fh, maxlen=max_lines)
-        for line in recent_lines:
-            try:
-                node = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(node, dict):
-                nodes.append(node)
+        p = Path(path)
+        if p.is_symlink():
+            p = p.resolve()
+        for node in tm.iter_jsonl_backward(p):
+            nodes.append(node)
+            if len(nodes) >= max_lines:
+                break
     except OSError:
         return []
+    nodes.reverse()
     return nodes
 
 
@@ -91,7 +91,7 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     prev: dict[str, Any] | None = None
 
     for node in nodes:
-        ts = _parse_ts(node.get("created_at"))
+        ts = _parse_ts(node.get("created_at") or node.get("createdAt"))
         if ts is None:
             continue
         if first_ts is None:
@@ -102,7 +102,6 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
             cat = (
                 "user_idle"
                 if (prev.get("type") == "PLANNER_RESPONSE" and node.get("type") == "USER_EXPLICIT")
-                or prev.get("type") == "USER_EXPLICIT"
                 else _CATEGORY.get(str(prev.get("type")), "other")
             )
             totals[cat] += gap
@@ -125,8 +124,9 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     # The final node is not attributed (no following timestamp); count its error if any.
     if prev is not None:
         perr = parse_error(prev)
-        if perr:
+        if perr and (perr["capacity"] or perr["http"] in (429, 503, 529)):
             errors_by_model[perr["model"]] += 1
+            timeouts += 1 if perr["timeout"] else 0
 
     wall = (last_ts - first_ts) if first_ts is not None and last_ts is not None else 0.0
     return {
@@ -150,7 +150,7 @@ def recent_capacity_errors(
         perr = parse_error(node)
         if not perr or not perr["capacity"]:
             continue
-        ts = _parse_ts(node.get("created_at"))
+        ts = _parse_ts(node.get("created_at") or node.get("createdAt"))
         if ts is None or now - ts > window_s:
             continue
         rec = out.setdefault(perr["model"], {"count": 0, "max_attempt": 0})
@@ -187,7 +187,7 @@ def slow_tool_calls(nodes: list[dict[str, Any]], *, threshold_s: float = SLOW_TO
     prev: dict[str, Any] | None = None
     prev_ts: float | None = None
     for node in nodes:
-        ts = _parse_ts(node.get("created_at"))
+        ts = _parse_ts(node.get("created_at") or node.get("createdAt"))
         if ts is None:
             continue
         if prev is not None and prev_ts is not None and prev.get("type") == "GENERIC":
@@ -207,8 +207,18 @@ def format_report(result: dict[str, Any]) -> str:
         lines.append("Capacity/API errors by model:")
         for m, n in sorted(result["capacity_errors_by_model"].items(), key=lambda kv: -kv[1]):
             lines.append(f"  {m}: {n} errors, {result['error_retry_s_by_model'].get(m, 0)}s in retries")
+    sub_cap = result.get("subagent_capacity_errors_by_model") or {}
+    if sub_cap:
+        sub_retry = result.get("subagent_error_retry_s_by_model") or {}
+        lines.append("Subagent capacity/API errors by model:")
+        for m, n in sorted(sub_cap.items(), key=lambda kv: -kv[1]):
+            lines.append(f"  {m}: {n} errors, {sub_retry.get(m, 0)}s in retries")
     if result["long_gaps"]:
         lines.append(f"Gaps >= {int(LONG_GAP_S)}s: {len(result['long_gaps'])}")
+    slow = result.get("slow_tool_calls") or []
+    if slow:
+        sample = ", ".join(f"step {s.get('step')} ({s.get('seconds')}s)" for s in slow[:5])
+        lines.append(f"Slow tool calls (>= {int(SLOW_TOOL_S)}s): {len(slow)} ({sample})")
     return "\n".join(lines)
 
 

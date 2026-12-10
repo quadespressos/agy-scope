@@ -629,7 +629,7 @@ def _bench_kpi4_mcp_resilience(tmp: Path) -> dict[str, Any]:
         "get_learned_insights_ok": "total_recorded_turns" in responses.get(7, {}).get("result", {}).get("content", [{}])[0].get("text", ""),
         "reset_ledger_ok": not temp_ledger.exists() and "Cleared" in responses.get(8, {}).get("result", {}).get("content", [{}])[0].get("text", ""),
         "unknown_method_32601": responses.get(9, {}).get("error", {}).get("code") == -32601,
-        "unknown_tool_32000": responses.get(10, {}).get("error", {}).get("code") == -32000,
+        "unknown_tool_32602": responses.get(10, {}).get("error", {}).get("code") == -32602,
         "post_error_ping_ok": responses.get(11, {}).get("result") == {},
     }
     passed = sum(1 for v in checks.values() if v)

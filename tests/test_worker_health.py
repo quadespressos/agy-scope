@@ -5,6 +5,8 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _isolated_env  # noqa: E402,F401  (isolates HOME/ANTIGRAVITY_HOME before importing scripts)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import fanout_detectors as fd  # noqa: E402
 import worker_health as wh  # noqa: E402

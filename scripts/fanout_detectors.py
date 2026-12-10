@@ -19,9 +19,11 @@ import latency_breakdown as lb
 
 SERIAL_IDLE_S = 60.0
 SERIAL_MIN_LAUNCHES = 2
+SERIAL_WINDOW_S = 7200.0  # only launches this recent count; older fan-out is history, not actionable
 STRAGGLER_RATIO = 3.0
 STRAGGLER_MIN_EXTRA_S = 300.0
 STRAGGLER_MIN_WORKERS = 3
+STRAGGLER_MAX_AGE_S = 7200.0  # a batch older than this is abandoned, not "still waiting"
 BATCH_WINDOW_S = 120.0
 CAPACITY_AFTER_LAUNCH_S = 900.0
 CAPACITY_MIN_ERRORS = 3
@@ -86,10 +88,41 @@ def _launches_in(node: dict[str, Any]) -> tuple[int, int, int]:
     return launches, adds, kills
 
 
-def extract_events(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+def _worker_kills_in(node: dict[str, Any]) -> int:
+    """Number of workers killed by a planner node (swarm kill + manage_subagents kill); -1 means kill_all."""
+    killed = 0
+    for tc in _tool_calls(node):
+        name = tc.get("name")
+        args = _tool_args(tc)
+        if name == "swarm" and _unquote(args.get("action")) == "kill":
+            killed += 1
+        elif name == "manage_subagents":
+            action = _unquote(args.get("Action") or args.get("action")).lower()
+            if action == "kill_all":
+                return -1
+            if action == "kill":
+                ids = args.get("ConversationIds")
+                if isinstance(ids, str):
+                    try:
+                        ids = json.loads(ids)
+                    except ValueError:
+                        ids = None
+                n = len([x for x in ids if x]) if isinstance(ids, list) else 0
+                if args.get("ConversationId"):
+                    n += 1
+                killed += max(n, 1)
+    return killed
+
+
+def extract_events(
+    nodes: list[dict[str, Any]],
+    *,
+    board_events: list[tuple[float, str]] | None = None,
+) -> dict[str, Any]:
     launch_nodes: list[dict[str, Any]] = []
     churn_events: list[tuple[float, str]] = []
     worker_msgs: list[tuple[float, str]] = []
+    kill_events: list[tuple[float, int]] = []
     for node in nodes:
         ts = lb._parse_ts(_created_at(node))
         if ts is None:
@@ -106,15 +139,22 @@ def extract_events(nodes: list[dict[str, Any]]) -> dict[str, Any]:
                 churn_events.append((ts, "add"))
             for _ in range(kills):
                 churn_events.append((ts, "kill"))
+            k = _worker_kills_in(node)
+            if k:
+                kill_events.append((ts, k))
         elif ntype in ("SYSTEM_MESSAGE", "USER_INPUT", "USER_EXPLICIT"):
             m = _SENDER_RE.search(str(node.get("content") or ""))
             if m:
                 worker_msgs.append((ts, m.group(1)))
-    return {"launch_nodes": launch_nodes, "churn": churn_events, "worker_msgs": worker_msgs}
+    if board_events:
+        worker_msgs.extend(board_events)
+        worker_msgs.sort(key=lambda item: item[0])
+    return {"launch_nodes": launch_nodes, "churn": churn_events, "worker_msgs": worker_msgs, "kills": kill_events}
 
 
-def serial_fanout(events: dict[str, Any]) -> str | None:
-    launches = events["launch_nodes"]
+def serial_fanout(events: dict[str, Any], *, now: float | None = None) -> str | None:
+    now = time.time() if now is None else now
+    launches = [ln for ln in events["launch_nodes"] if now - ln["ts"] <= SERIAL_WINDOW_S]
     run: list[dict[str, Any]] = []
     best: list[dict[str, Any]] = []
     for i, cur in enumerate(launches):
@@ -159,9 +199,18 @@ def straggler(events: dict[str, Any], *, now: float | None = None) -> str | None
     durations = sorted(ts - start for ts in first_msg.values())
     if len(durations) < STRAGGLER_MIN_WORKERS - 1 or expected < STRAGGLER_MIN_WORKERS:
         return None
+    killed = 0
+    for ts, k in events.get("kills") or []:
+        if ts >= start:
+            if k < 0:  # kill_all: nothing is outstanding any more
+                killed = expected
+                break
+            killed += k
     med = statistics.median(durations)
-    outstanding = expected - len(durations)
+    outstanding = max(0, expected - len(durations) - killed)
     waiting = now - start
+    if waiting > STRAGGLER_MAX_AGE_S:
+        return None
     if outstanding > 0 and waiting > STRAGGLER_RATIO * max(med, 1.0) and waiting - med >= STRAGGLER_MIN_EXTRA_S:
         return (
             f"Straggler: {outstanding} of {expected} workers have not reported after {int(waiting // 60)} min, "
@@ -224,7 +273,7 @@ def fanout_alerts(
 ) -> list[str]:
     events = events if events is not None else extract_events(nodes)
     out = [
-        serial_fanout(events),
+        serial_fanout(events, now=now),
         straggler(events, now=now),
         capacity_under_fanout(nodes, events, now=now),
         churn(events, now=now),

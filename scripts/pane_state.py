@@ -14,6 +14,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import subagent_ledger as sl
+
 REMIND_MAX = 3
 KEEP_MAX = 200
 
@@ -28,11 +30,32 @@ def _state_path() -> Path | None:
 
 
 def _load(p: Path) -> dict[str, Any]:
+    """Load the state map, dropping malformed entries (non-dict values) so callers never see them."""
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
-        return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(d, dict):
+        return {}
+    return {k: v for k, v in d.items() if isinstance(k, str) and k and isinstance(v, dict)}
+
+
+def _rec_ts(v: Any) -> float:
+    if not isinstance(v, dict):
+        return 0.0
+    try:
+        return float(v.get("ts", 0) or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _rec_reminders(v: Any) -> int:
+    if not isinstance(v, dict):
+        return 0
+    try:
+        return int(v.get("reminders", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _atomic_write_text(p: Path, text: str) -> None:
@@ -60,8 +83,10 @@ def _atomic_write_text(p: Path, text: str) -> None:
 
 
 def _save(p: Path, d: dict[str, Any]) -> None:
+    for k in [k for k, v in d.items() if not isinstance(k, str) or not k or not isinstance(v, dict)]:
+        d.pop(k, None)
     if len(d) > KEEP_MAX:
-        for k in sorted(d, key=lambda k: float(d[k].get("ts", 0)))[: len(d) - KEEP_MAX]:
+        for k in sorted(d, key=lambda k: _rec_ts(d[k]))[: len(d) - KEEP_MAX]:
             d.pop(k, None)
     _atomic_write_text(p, json.dumps(d))
 
@@ -72,12 +97,13 @@ def mark_opened(conversation_id: str | None, *, path: Path | None = None) -> Non
     p = path or _state_path()
     if p is None:
         return
-    d = _load(p)
-    d[str(conversation_id)] = {"opened": True, "reminders": 0, "ts": time.time()}
-    try:
-        _save(p, d)
-    except OSError:
-        pass
+    with sl.file_lock(str(p) + ".lock"):
+        d = _load(p)
+        d[str(conversation_id)] = {"opened": True, "reminders": 0, "ts": time.time()}
+        try:
+            _save(p, d)
+        except OSError:
+            pass
 
 
 def should_remind(conversation_id: str | None, *, path: Path | None = None) -> bool:
@@ -89,20 +115,26 @@ def should_remind(conversation_id: str | None, *, path: Path | None = None) -> b
     p = path or _state_path()
     if p is None:
         return False
-    d = _load(p)
-    rec = d.get(str(conversation_id)) or {"opened": False, "reminders": 0}
-    if rec.get("opened") or int(rec.get("reminders", 0)) >= REMIND_MAX:
-        return False
-    d[str(conversation_id)] = {"opened": False, "reminders": int(rec.get("reminders", 0)) + 1, "ts": time.time()}
-    try:
-        _save(p, d)
-    except OSError:
-        pass
-    return True
+    with sl.file_lock(str(p) + ".lock"):
+        d = _load(p)
+        rec = d.get(str(conversation_id))
+        if not isinstance(rec, dict):
+            rec = {"opened": False, "reminders": 0}
+        reminders = _rec_reminders(rec)
+        if rec.get("opened") or reminders >= REMIND_MAX:
+            return False
+        d[str(conversation_id)] = {"opened": False, "reminders": reminders + 1, "ts": time.time()}
+        try:
+            _save(p, d)
+        except OSError:
+            pass
+        return True
 
 
 def reminder_text(conversation_id: str) -> str:
     return (
-        "Open AGY Scope: call_mcp_tool(ServerName=\"agy-scope_agy-scope\", "
-        f"ToolName=\"open_agy_scope\", Arguments={{\"conversation_id\": \"{conversation_id}\"}})"
+        "Open AGY Scope: Side pane is not open yet. Call "
+        "call_mcp_tool(ServerName=\"agy-scope_agy-scope\", "
+        f"ToolName=\"open_agy_scope\", Arguments={{\"conversation_id\": \"{conversation_id}\"}}) "
+        "in parallel with your next action."
     )

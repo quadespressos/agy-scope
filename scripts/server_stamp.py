@@ -86,13 +86,22 @@ def stale_warning(*, path: Path | None = None, scripts_dir: Path | None = None) 
     if p is None:
         return None
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("warned"):
-            return None
-        if code_mtime(scripts_dir) - float(data.get("code_mtime", 0)) <= STALE_MARGIN_S:
-            return None
-        data["warned"] = True
-        _atomic_write_text(p, json.dumps(data))
+        import subagent_ledger as _sl
+
+        lock_ctx = _sl.file_lock(str(p) + ".lock")
+    except Exception:
+        from contextlib import nullcontext
+
+        lock_ctx = nullcontext()
+    try:
+        with lock_ctx:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("warned"):
+                return None
+            if code_mtime(scripts_dir) - float(data.get("code_mtime", 0)) <= STALE_MARGIN_S:
+                return None
+            data["warned"] = True
+            _atomic_write_text(p, json.dumps(data))
     except (OSError, ValueError):
         return None
     return STALE_TEXT

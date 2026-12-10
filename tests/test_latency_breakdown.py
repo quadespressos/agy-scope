@@ -2,6 +2,8 @@ import sys
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _isolated_env  # noqa: E402,F401  (isolates HOME/ANTIGRAVITY_HOME before importing scripts)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import latency_breakdown as lb  # noqa: E402
 

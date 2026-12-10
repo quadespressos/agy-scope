@@ -7,6 +7,8 @@ import json
 import os
 import sqlite3
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,25 @@ APP_URI = "ui://agy-scope/viewer.html"
 VIEWER_HTML_PATH = Path(__file__).resolve().parent.parent / "ui" / "viewer.html"
 _STORAGE_CACHE_TTL_S = 60.0
 _storage_cache: tuple[float, dict[str, Any]] | None = None
+_MODEL_RATES_REFRESH_COOLDOWN_S = 60.0
+_MODEL_RATES_MAX_FILES = 150
+_last_rates_refresh: float = float("-inf")
+_SUBAGENT_IDS_CACHE: dict[tuple[str, int, int, str], list[str]] = {}
 _HANDOFF_CACHE: dict[tuple[str, int, str], dict[str, Any]] = {}
+_CACHE_LOCK = threading.Lock()
+_PREFS_LOCK = threading.Lock()
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
+_STRING_ARGS = ("conversation_id", "transcript_path", "goal_summary", "etag", "idempotency_key", "detail", "workspace_path")
+_MAX_STRING_ARG_LEN = 16_384
+
+
+class ToolArgumentError(ValueError):
+    """Invalid tool arguments; surfaced as an isError tool result."""
+
+
+class UnknownToolError(KeyError):
+    """Tool name not in TOOLS; surfaced as JSON-RPC -32602."""
 
 TOOLS = [
     {
@@ -40,6 +60,7 @@ TOOLS = [
                 "transcript_path": {"type": "string", "description": "Optional explicit path to transcript.jsonl."},
             },
         },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "_meta": {
             "ui": {"resourceUri": APP_URI},
             "com.google.antigravity/ui": {
@@ -62,8 +83,10 @@ TOOLS = [
             "properties": {
                 "conversation_id": {"type": "string", "description": "Antigravity conversation UUID."},
                 "transcript_path": {"type": "string", "description": "Optional explicit path to transcript.jsonl."},
+                "detail": {"type": "string", "enum": ["summary", "full"], "description": "Response verbosity: 'summary' (compact) or 'full'."},
             },
         },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "prepare_clean_handoff",
@@ -77,14 +100,17 @@ TOOLS = [
             "properties": {
                 "conversation_id": {"type": "string", "description": "Antigravity conversation UUID."},
                 "transcript_path": {"type": "string", "description": "Optional explicit path to transcript.jsonl."},
+                "detail": {"type": "string", "enum": ["summary", "full"], "description": "Response verbosity: 'summary' (compact) or 'full'."},
                 "goal_summary": {"type": "string", "description": "Current objective and next concrete step."},
                 "files_touched": {
                     "type": "array",
                     "items": {"type": "string"},
                     "description": "Key file paths modified or under investigation.",
                 },
+                "idempotency_key": {"type": "string", "description": "Optional deduplication key for repeated calls."},
             },
         },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "get_learned_insights",
@@ -93,6 +119,25 @@ TOOLS = [
             "KV-cache TTL gap thresholds accumulated from local turn history."
         ),
         "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+    },
+    {
+        "name": "get_weekly_report",
+        "description": (
+            "Generate a local usage report over the last N days (default 7) with sessions, turns, "
+            "cache-hit rate, estimated spend, cache savings, per-model breakdown, top sessions, and "
+            "period-over-period deltas."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Lookback window in days (1-90, default 7).",
+                },
+            },
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "get_latency_breakdown",
@@ -106,8 +151,10 @@ TOOLS = [
             "properties": {
                 "conversation_id": {"type": "string"},
                 "transcript_path": {"type": "string"},
+                "include_subagents": {"type": "boolean", "description": "Include child subagent capacity errors."},
             },
         },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "get_model_error_rates",
@@ -116,16 +163,19 @@ TOOLS = [
             "transcripts, with a recommended lowest-error model for workers. Pass refresh=true to recompute."
         ),
         "inputSchema": {"type": "object", "properties": {"refresh": {"type": "boolean"}}},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "reset_killed_subagents_ledger",
         "description": "Clear the local killed-subagents ledger. Requires confirm=true; only call when the user explicitly asks.",
         "inputSchema": {"type": "object", "properties": {"confirm": {"type": "boolean"}}},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "openWorldHint": False},
     },
     {
         "name": "inspect_storage_bloat",
         "description": "Read-only disk usage audit of Antigravity brain, browser_recordings, and conversations directories.",
         "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
     },
     {
         "name": "app_prepare_clean_handoff",
@@ -135,8 +185,12 @@ TOOLS = [
             "properties": {
                 "conversation_id": {"type": "string"},
                 "transcript_path": {"type": "string"},
+                "goal_summary": {"type": "string"},
+                "files_touched": {"type": "array", "items": {"type": "string"}},
+                "idempotency_key": {"type": "string"},
             },
         },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
         "_meta": {"ui": {"resourceUri": APP_URI, "visibility": ["app"]}},
     },
     {
@@ -147,10 +201,45 @@ TOOLS = [
             "properties": {
                 "conversation_id": {"type": "string"},
                 "transcript_path": {"type": "string"},
+                "workspace_path": {"type": "string"},
                 "etag": {"type": "string"},
                 "include_handoff": {"type": "boolean", "description": "Return clean-handoff markdown instead of the dashboard (fallback when app_prepare_clean_handoff is host-disabled)."},
             },
         },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"resourceUri": APP_URI, "visibility": ["app"]}},
+    },
+    {
+        "name": "app_get_diagnostics",
+        "description": "UI helper: build a sanitized diagnostic bundle and pre-filled GitHub Issue URL with recent scrubbed errors.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string"},
+                "transcript_path": {"type": "string"},
+                "user_note": {"type": "string"},
+            },
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"resourceUri": APP_URI, "visibility": ["app"]}},
+    },
+    {
+        "name": "app_get_ui_prefs",
+        "description": "UI helper: load persisted AGY Scope panel preferences (theme, scope, view mode).",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False},
+        "_meta": {"ui": {"resourceUri": APP_URI, "visibility": ["app"]}},
+    },
+    {
+        "name": "app_set_ui_prefs",
+        "description": "UI helper: persist AGY Scope panel preferences (theme, scope, view mode).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prefs": {"type": "object", "description": "Preference key/value pairs to merge."}
+            },
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         "_meta": {"ui": {"resourceUri": APP_URI, "visibility": ["app"]}},
     },
 ]
@@ -161,13 +250,114 @@ def _send(payload: dict[str, Any]) -> None:
     sys.stdout.flush()
 
 
+def _ui_prefs_path() -> Path:
+    plugin_data = os.environ.get("PLUGIN_DATA")
+    base = Path(plugin_data).expanduser() if plugin_data else (Path.home() / ".gemini" / "agy-scope")
+    return base / "ui_prefs.json"
+
+
+def _load_ui_prefs() -> dict[str, Any]:
+    p = _ui_prefs_path()
+    try:
+        if p.is_symlink() or not p.is_file():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_ui_prefs(updates: dict[str, Any]) -> dict[str, Any]:
+    p = _ui_prefs_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if p.is_symlink():
+        raise ValueError("Refusing to write ui_prefs.json through symlink.")
+    with _PREFS_LOCK:
+        import subagent_ledger as _sl
+
+        with _sl.file_lock(str(p) + ".lock"):
+            current = _load_ui_prefs()
+            for k, v in updates.items():
+                if isinstance(k, str) and len(k) <= 64 and isinstance(v, (str, int, float, bool, type(None))):
+                    current[k] = v
+            fd, tmp_name = tempfile.mkstemp(prefix="ui_prefs_", suffix=".tmp", dir=str(p.parent))
+            try:
+                os.chmod(tmp_name, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(current, ensure_ascii=True))
+                _sl.replace_with_retry(tmp_name, p)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return current
+
+
+def _load_token_saver_summary() -> dict[str, Any] | None:
+    env_p = os.environ.get("AGY_TOKEN_SAVER_METRICS")
+    cand = Path(env_p).expanduser() if env_p else (Path.home() / ".gemini" / "config" / "plugins" / "antigravity-token-saver" / "metrics.jsonl")
+    if cand.is_symlink() or not cand.is_file():
+        return None
+    runs = 0
+    tokens_saved = 0
+    try:
+        with cand.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= 2000:
+                    break
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict):
+                    runs += 1
+                    tokens_saved += tm._safe_int(rec.get("tokens_saved") or rec.get("estimated_tokens_saved"))
+    except OSError:
+        return None
+    return {"runs": runs, "tokens_saved": tokens_saved} if runs > 0 else None
+
+
+def _load_measured_tool_timings(conversation_id: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+    for home in tm.candidate_antigravity_homes():
+        cand = home / "tool_timings.jsonl"
+        if cand.is_dir() or cand.is_symlink() or not cand.is_file():
+            continue
+        out: list[dict[str, Any]] = []
+        try:
+            for line in cand.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if conversation_id and rec.get("conv_id") and rec.get("conv_id") != conversation_id:
+                    continue
+                out.append(rec)
+        except OSError:
+            continue
+        if out:
+            return out[-limit:]
+    return []
+
+
 def _get_cached_storage_bloat() -> dict[str, Any]:
     global _storage_cache
     now = time.monotonic()
-    if _storage_cache is not None and (now - _storage_cache[0]) < _STORAGE_CACHE_TTL_S:
-        return _storage_cache[1]
+    with _CACHE_LOCK:
+        if _storage_cache is not None and (now - _storage_cache[0]) < _STORAGE_CACHE_TTL_S:
+            return _storage_cache[1]
     data = tm.inspect_storage_bloat()
-    _storage_cache = (now, data)
+    with _CACHE_LOCK:
+        _storage_cache = (time.monotonic(), data)
     return data
 
 
@@ -262,6 +452,21 @@ def _save_handoff_to_mem(
                 pass
 
 
+def _first_file_sig(rel_paths: tuple[str, ...], *, bucket_s: int = 0) -> str:
+    for root in tm.candidate_antigravity_homes():
+        for rel in rel_paths:
+            cand = root / rel
+            try:
+                if cand.is_file() and not cand.is_symlink():
+                    st = cand.stat()
+                    if bucket_s > 0:
+                        return f"{int(st.st_mtime // bucket_s)}:{st.st_size // 16384}"
+                    return f"{st.st_mtime_ns}:{st.st_size}"
+            except OSError:
+                continue
+    return "0"
+
+
 def _compute_etag(args: dict[str, Any]) -> str:
     path = tm.find_transcript_path(
         conversation_id=args.get("conversation_id"),
@@ -274,8 +479,13 @@ def _compute_etag(args: dict[str, Any]) -> str:
         st = path.stat()
         conv_id = path.parents[2].name if len(path.parents) >= 3 else path.name
         db_p = tl.default_db_path()
-        db_mtime = db_p.stat().st_mtime_ns if db_p.is_file() else 0
+        db_wal = Path(f"{db_p}-wal")
+        db_main_mtime = db_p.stat().st_mtime_ns if db_p.is_file() else 0
+        db_wal_sig = f"{db_wal.stat().st_mtime_ns}:{db_wal.stat().st_size}" if db_wal.is_file() else "0"
+        db_mtime = f"{db_main_mtime}:{db_wal_sig}"
         swarm_sig = "0"
+        m_sig = "0"
+        members: dict[str, Any] = {}
         if len(path.parents) >= 2:
             swarm_dir = path.parents[1] / "swarm"
             members_file = swarm_dir / "members.json"
@@ -287,31 +497,58 @@ def _compute_etag(args: dict[str, Any]) -> str:
             ):
                 try:
                     mst = members_file.stat()
+                    m_sig = f"{mst.st_mtime_ns}:{mst.st_size}"
                     _, members = tm.extract_swarm_members_from_transcript(
                         transcript_path=path,
                         conversation_id=args.get("conversation_id") or conv_id,
                     )
-                    child_max_mtime = 0
-                    child_total_size = 0
-                    for cid in members:
-                        cpath = tm.find_transcript_path(conversation_id=cid, auto_discover=False)
-                        if cpath is not None:
-                            try:
-                                cst = cpath.stat()
-                                if cst.st_mtime_ns > child_max_mtime:
-                                    child_max_mtime = cst.st_mtime_ns
-                                child_total_size += cst.st_size
-                            except OSError:
-                                pass
-                    swarm_sig = f"{mst.st_mtime_ns}:{mst.st_size}:{len(members)}:{child_max_mtime}:{child_total_size}"
                 except OSError:
-                    swarm_sig = "merr"
-        return f"{st.st_mtime_ns}:{st.st_size}:{conv_id}:{db_mtime}:{swarm_sig}"
+                    m_sig = "merr"
+        sub_cache_key = (str(path), st.st_mtime_ns, st.st_size, m_sig)
+        with _CACHE_LOCK:
+            child_ids = _SUBAGENT_IDS_CACHE.get(sub_cache_key)
+        if child_ids is None:
+            child_ids = tm.extract_subagent_ids_from_transcript(
+                transcript_path=path,
+                conversation_id=args.get("conversation_id") or conv_id,
+                max_nodes=4000,
+                swarm_members=members,
+            )[:24]
+            with _CACHE_LOCK:
+                _SUBAGENT_IDS_CACHE[sub_cache_key] = child_ids
+                if len(_SUBAGENT_IDS_CACHE) > 64:
+                    _SUBAGENT_IDS_CACHE.pop(next(iter(_SUBAGENT_IDS_CACHE)))
+        if members or child_ids or m_sig != "0":
+            child_max_mtime = 0
+            child_total_size = 0
+            for cid in child_ids:
+                cpath = tm.find_transcript_path(conversation_id=cid, auto_discover=False)
+                if cpath is not None:
+                    try:
+                        cst = cpath.stat()
+                        if cst.st_mtime_ns > child_max_mtime:
+                            child_max_mtime = cst.st_mtime_ns
+                        child_total_size += cst.st_size
+                    except OSError:
+                        pass
+            swarm_sig = f"{m_sig}:{len(child_ids)}:{child_max_mtime}:{child_total_size}"
+        quota_sig = _first_file_sig((qc.QUOTA_SNAPSHOTS_FILENAME,))
+        active_sig = _first_file_sig(("agy_scope_active_session.json",))
+        ls_log_sig = _first_file_sig(
+            ("language_server.log", "logs/language_server.log", "daemon/language_server.log"),
+            bucket_s=30,
+        )
+        return f"{st.st_mtime_ns}:{st.st_size}:{conv_id}:{db_mtime}:{swarm_sig}:{quota_sig}:{active_sig}:{ls_log_sig}"
     except OSError:
         return "err"
 
 
 def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        poll_interval = 2.0 if not args.get("etag") else 15.0
+        qc.poll_and_record_quota(min_poll_interval_s=poll_interval, timeout_s=0.4)
+    except Exception:
+        pass
     etag = _compute_etag(args)
     if args.get("etag") and args.get("etag") == etag:
         return {"unchanged": True, "etag": etag}
@@ -322,6 +559,7 @@ def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
     )
     insights = tl.get_learned_insights()
     daily_trends = tl.get_daily_trends(days=7)
+    weekly_report = tl.get_weekly_report(days=7)
     storage = _get_cached_storage_bloat()
     active_session = tm.get_active_session()
     ws_path = (
@@ -333,17 +571,66 @@ def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
     conversations = tm.list_recent_conversations(limit=15)
     ls_diagnostics = qc.scan_language_server_log()
     top_context_eaters = tm.compute_top_context_eaters(metrics.get("path")) if metrics.get("found") else []
+    token_saver = _load_token_saver_summary()
     return {
         "etag": etag,
         "metrics": metrics,
         "insights": insights,
         "daily_trends": daily_trends,
+        "weekly_report": weekly_report,
         "storage": storage,
         "rule_bloat": rule_bloat,
         "conversations": conversations,
         "ls_diagnostics": ls_diagnostics,
         "top_context_eaters": top_context_eaters,
+        "token_saver": token_saver,
     }
+
+
+def _validate_tool_args(args: dict[str, Any]) -> None:
+    for key in _STRING_ARGS:
+        val = args.get(key)
+        if val is None:
+            continue
+        if not isinstance(val, str):
+            raise ToolArgumentError(f"Invalid {key}: expected a string.")
+        if len(val) > _MAX_STRING_ARG_LEN:
+            raise ToolArgumentError(f"Invalid {key}: too long.")
+    conv_id = args.get("conversation_id")
+    if conv_id and not tm._VALID_CONV_ID_RE.match(conv_id):
+        raise ToolArgumentError("Invalid conversation_id: expected an Antigravity conversation UUID.")
+    files = args.get("files_touched")
+    if files is not None and (
+        not isinstance(files, list) or len(files) > 500 or not all(isinstance(f, str) for f in files)
+    ):
+        raise ToolArgumentError("Invalid files_touched: expected a list of strings.")
+    prefs = args.get("prefs")
+    if prefs is not None and not isinstance(prefs, dict):
+        raise ToolArgumentError("Invalid prefs: expected an object.")
+
+
+def _tool_error(message: str) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+_TOOL_NAMES = frozenset(t["name"] for t in TOOLS)
+
+
+def call_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """MCP tools/call entry point: unknown tools raise UnknownToolError; failures become isError results."""
+    if name not in _TOOL_NAMES:
+        raise UnknownToolError(name)
+    try:
+        _validate_tool_args(args)
+        return _handle_tool_call(name, args)
+    except Exception as exc:  # noqa: BLE001 - tool failures are reported in-band per MCP spec
+        try:
+            import diagnostics as _diag
+
+            _diag.record_error(f"mcp:{name}", exc)
+        except Exception:
+            pass
+        return _tool_error(f"{name} failed: {exc}")
 
 
 def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -484,7 +771,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         session_id = str(conv_id or metrics.get("conversation_id") or "")
         idem_key = str(safe_args.get("idempotency_key") or goal)
         cache_key = (session_id, ctx, hashlib.sha256(idem_key.encode("utf-8", errors="replace")).hexdigest()[:16])
-        cached_handoff = _HANDOFF_CACHE.get(cache_key)
+        with _CACHE_LOCK:
+            cached_handoff = _HANDOFF_CACHE.get(cache_key)
         if cached_handoff is not None:
             return {
                 "content": [{"type": "text", "text": cached_handoff["handoff_markdown"]}],
@@ -510,17 +798,63 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "context_health_summary": metrics.get("context_health_summary"),
             "deduplicated": False,
         }
-        _HANDOFF_CACHE[cache_key] = structured
-        if len(_HANDOFF_CACHE) > 64:
-            _HANDOFF_CACHE.pop(next(iter(_HANDOFF_CACHE)))
+        with _CACHE_LOCK:
+            _HANDOFF_CACHE[cache_key] = structured
+            if len(_HANDOFF_CACHE) > 64:
+                _HANDOFF_CACHE.pop(next(iter(_HANDOFF_CACHE)))
         return {
             "content": [{"type": "text", "text": handoff}],
             "structuredContent": structured,
         }
 
+    if name == "app_get_diagnostics":
+        import diagnostics as _diag
+
+        conv_id = safe_args.get("conversation_id")
+        t_path = safe_args.get("transcript_path")
+        user_note = str(safe_args.get("user_note") or "")
+        metrics = None
+        if conv_id or t_path:
+            try:
+                metrics = tm.analyze_transcript(
+                    transcript_path=t_path,
+                    conversation_id=conv_id,
+                    include_subagents=False,
+                    include_quota=False,
+                )
+            except Exception as exc:
+                _diag.record_error("mcp:app_get_diagnostics", exc)
+        bundle = _diag.build_diagnostic_bundle(metrics, user_note=user_note)
+        return {
+            "content": [{"type": "text", "text": bundle["markdown"]}],
+            "structuredContent": bundle,
+        }
+
     if name == "get_learned_insights":
         insights = tl.get_learned_insights()
+        ts_savings = _load_token_saver_summary()
+        if ts_savings:
+            insights["token_saver"] = ts_savings
         return {"content": [{"type": "text", "text": json.dumps(insights, indent=2, ensure_ascii=True)}]}
+
+    if name == "get_weekly_report":
+        raw_days = safe_args.get("days", 7)
+        if isinstance(raw_days, bool) or not isinstance(raw_days, int):
+            raise ToolArgumentError("Invalid days: expected an integer between 1 and 90.")
+        report = tl.get_weekly_report(days=raw_days)
+        return {
+            "content": [{"type": "text", "text": report["markdown"]}],
+            "structuredContent": report,
+        }
+
+    if name == "app_get_ui_prefs":
+        prefs = _load_ui_prefs()
+        return {"content": [{"type": "text", "text": "OK"}], "structuredContent": {"prefs": prefs}}
+
+    if name == "app_set_ui_prefs":
+        raw_prefs = safe_args.get("prefs")
+        prefs = _save_ui_prefs(raw_prefs if isinstance(raw_prefs, dict) else {})
+        return {"content": [{"type": "text", "text": "OK"}], "structuredContent": {"prefs": prefs}}
 
     if name == "get_latency_breakdown":
         lpath = tm.find_transcript_path(
@@ -533,18 +867,66 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         lnodes = lb.load_nodes(lpath)
         result = lb.analyze_latency(lnodes)
         result["slow_tool_calls"] = lb.slow_tool_calls(lnodes)
+        measured = _load_measured_tool_timings(safe_args.get("conversation_id"))
+        if measured:
+            result["measured_tool_timings"] = measured
+        if safe_args.get("include_subagents", True):
+            child_ids = tm.extract_subagent_ids_from_transcript(
+                transcript_path=lpath,
+                conversation_id=safe_args.get("conversation_id"),
+                max_nodes=4000,
+            )[:24]
+            if child_ids:
+                sub_cap: dict[str, int] = {}
+                sub_retry: dict[str, int] = {}
+                sub_wall_s = 0
+                sub_retry_s = 0
+                sub_count = 0
+                for cid in child_ids:
+                    cpath = tm.find_transcript_path(conversation_id=cid, auto_discover=False)
+                    if cpath is None:
+                        continue
+                    c_res = lb.analyze_latency(lb.load_nodes(cpath))
+                    sub_count += 1
+                    sub_wall_s += int(c_res.get("wall_s") or 0)
+                    c_secs = c_res.get("seconds_by_category") or {}
+                    sub_retry_s += int(c_secs.get("error_retry") or 0)
+                    for m, cnt in (c_res.get("capacity_errors_by_model") or {}).items():
+                        sub_cap[m] = sub_cap.get(m, 0) + int(cnt)
+                    for m, sec in (c_res.get("error_retry_s_by_model") or {}).items():
+                        sub_retry[m] = sub_retry.get(m, 0) + int(sec)
+                result["subagent_latency_summary"] = {
+                    "subagent_count": sub_count,
+                    "wall_s": sub_wall_s,
+                    "error_retry_s": sub_retry_s,
+                }
+                if sub_cap:
+                    result["subagent_capacity_errors_by_model"] = sub_cap
+                    result["subagent_error_retry_s_by_model"] = sub_retry
         return {
             "content": [{"type": "text", "text": lb.format_report(result)}],
             "structuredContent": result,
         }
 
     if name == "get_model_error_rates":
+        global _last_rates_refresh
         home = wh._antigravity_home()
         if home is None:
             return {"content": [{"type": "text", "text": "No Antigravity brain directory found."}]}
         rates, stale = wh.load_rates(home)
-        if safe_args.get("refresh") or not rates or stale:
-            rates = wh.refresh_rates()
+        now_mono = time.monotonic()
+        wants_refresh = bool(safe_args.get("refresh"))
+        with _CACHE_LOCK:
+            can_refresh = (now_mono - _last_rates_refresh) >= _MODEL_RATES_REFRESH_COOLDOWN_S
+            if (stale or wants_refresh) and can_refresh:
+                _last_rates_refresh = now_mono
+                do_refresh = True
+            else:
+                do_refresh = False
+        # Cooldown always applies: an empty-but-fresh cache ({} rates, recent computed_at) is valid,
+        # and a missing/stale cache must not trigger a 150-transcript rescan on every call.
+        if do_refresh:
+            rates = wh.refresh_rates(max_files=_MODEL_RATES_MAX_FILES)
         payload = {"rates": rates, "recommended": wh.recommend_model(rates)}
         return {
             "content": [{"type": "text", "text": json.dumps(payload, indent=2, ensure_ascii=True)}],
@@ -553,23 +935,33 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     if name == "reset_killed_subagents_ledger":
         if safe_args.get("confirm") is not True:
-            return {"content": [{"type": "text", "text": "Refused: pass confirm=true (user must explicitly request clearing the ledger)."}]}
+            return _tool_error("Refused: pass confirm=true (user must explicitly request clearing the ledger).")
         p = tm._ledger_path()
         try:
-            if p.exists():
-                p.unlink()
+            import subagent_ledger as _sl
+
+            with _sl.file_lock(str(p) + ".lock"):
+                if p.exists():
+                    p.unlink()
         except OSError as exc:
-            return {"content": [{"type": "text", "text": f"Failed to clear killed-subagents ledger: {exc}"}]}
+            return _tool_error(f"Failed to clear killed-subagents ledger: {exc}")
         return {"content": [{"type": "text", "text": "Cleared killed-subagents ledger."}]}
 
     if name == "inspect_storage_bloat":
-        storage = tm.inspect_storage_bloat()
+        storage = _get_cached_storage_bloat()
         return {
             "content": [{"type": "text", "text": json.dumps(storage, indent=2, ensure_ascii=True)}],
             "structuredContent": storage,
         }
 
     raise ValueError(f"Unknown tool: {name}")
+
+
+def negotiate_protocol_version(requested: Any) -> str:
+    """Echo the client's protocolVersion only if supported; otherwise offer our latest."""
+    if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested
+    return LATEST_PROTOCOL_VERSION
 
 
 def main() -> int:
@@ -592,12 +984,15 @@ def main() -> int:
         try:
             req = json.loads(raw)
         except Exception:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
         if not isinstance(req, dict):
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
             continue
         req_id = req.get("id")
         method = req.get("method")
         if req_id is None:
+            # Notification (or id-less request): never answered.
             continue
         raw_params = req.get("params")
         if raw_params is None:
@@ -616,7 +1011,7 @@ def main() -> int:
         try:
             if method == "initialize":
                 result = {
-                    "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+                    "protocolVersion": negotiate_protocol_version(params.get("protocolVersion")),
                     "capabilities": {"tools": {}, "resources": {}},
                     "serverInfo": {"name": "agy-scope", "version": "0.2.0"},
                     "instructions": (
@@ -655,7 +1050,17 @@ def main() -> int:
                         }
                     )
                     continue
-                result = _handle_tool_call(tool_name, tool_args)
+                try:
+                    result = call_tool(tool_name, tool_args)
+                except UnknownToolError:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": f"Unknown tool: {tool_name[:128]}"},
+                        }
+                    )
+                    continue
             elif method == "resources/list":
                 result = {
                     "resources": [
@@ -671,7 +1076,9 @@ def main() -> int:
                 uri = params.get("uri")
                 if uri != APP_URI:
                     raise ValueError(f"Unknown resource URI: {uri}")
-                html = VIEWER_HTML_PATH.read_text(encoding="utf-8")
+                override_html = os.environ.get("AGY_SCOPE_APP_HTML")
+                html_path = Path(override_html).expanduser() if override_html else VIEWER_HTML_PATH
+                html = html_path.read_text(encoding="utf-8")
                 result = {
                     "contents": [
                         {

@@ -1,0 +1,17 @@
+{
+  "name": "agy-scope",
+  "version": "0.2.0",
+  "description": "Live context window, KV prompt-cache TTL, and quota/cost profiler for Google Antigravity.",
+  "contextFileName": "skills/agy-scope/SKILL.md",
+  "mcpServers": {
+    "agy-scope": {
+      "command": "python3",
+      "args": [
+        "${extensionPath}/scripts/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONUTF8": "1"
+      }
+    }
+  }
+}

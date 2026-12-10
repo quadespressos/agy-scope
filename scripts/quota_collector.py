@@ -111,9 +111,15 @@ def compute_weighted_burn_tokens(
     return round(base * get_model_quota_multiplier(model_label))
 
 
-def _is_pid_alive(pid: int) -> bool:
+def _is_pid_alive(pid: int, *, hub_path: Path | str | None = None) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
+    if hub_path is not None:
+        norm = str(hub_path).replace("\\", "/")
+        if norm.startswith("/mnt/") and len(norm) > 6 and norm[6] == "/":
+            # Windows LS hub inspected from WSL2: Windows PIDs do not exist in Linux /proc,
+            # so os.kill(pid, 0) would falsely reject a live Windows Language Server.
+            return True
     try:
         os.kill(pid, 0)
         return True
@@ -149,7 +155,7 @@ def find_live_ls_hub(roots: list[Path] | None = None) -> dict[str, Any] | None:
                     and https_port > 0
                     and isinstance(csrf, str)
                     and csrf
-                    and _is_pid_alive(pid)
+                    and _is_pid_alive(pid, hub_path=entry)
                 ):
                     candidates.append(
                         {
@@ -283,13 +289,12 @@ def fetch_live_ls_quota(
     return snap, hub["root"]
 
 
-def _parse_iso_ms(iso_str: str | None) -> float | None:
-    if not iso_str or not isinstance(iso_str, str):
-        return None
-    try:
-        return datetime.fromisoformat(iso_str.replace("Z", "+00:00")).timestamp() * 1000.0
-    except ValueError:
-        return None
+def _parse_iso_ms(iso_str: Any) -> float | None:
+    """Epoch milliseconds for an ISO/epoch timestamp via the shared transcript_metrics.parse_timestamp."""
+    import transcript_metrics as tm  # noqa: PLC0415 - lazy: transcript_metrics imports this module lazily too
+
+    sec = tm.parse_timestamp(iso_str)
+    return sec * 1000.0 if sec is not None else None
 
 
 def _snapshots_have_meaningful_delta(prev: dict[str, Any], nxt: dict[str, Any]) -> bool:
@@ -349,24 +354,43 @@ def append_quota_snapshot_if_changed(
 
     file_path = root / QUOTA_SNAPSHOTS_FILENAME
     try:
-        prev = _read_last_snapshot(file_path)
-        if prev is not None:
-            prev_ms = _parse_iso_ms(prev.get("capturedAt"))
-            next_ms = _parse_iso_ms(snapshot.get("capturedAt"))
-            elapsed_s = ((next_ms - prev_ms) / 1000.0) if (prev_ms and next_ms) else heartbeat_s
-            if not _snapshots_have_meaningful_delta(prev, snapshot) and elapsed_s < heartbeat_s:
-                return False
+        import subagent_ledger as _sl
 
-        if file_path.is_file() and file_path.stat().st_size > MAX_SNAPSHOT_BYTES:
-            lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP_SNAPSHOT_LINES:]
-            tmp_path = file_path.with_suffix(file_path.suffix + f".tmp.{os.getpid()}")
-            tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            os.replace(tmp_path, file_path)
+        lock_ctx = _sl.file_lock(str(file_path) + ".lock")
+        replace_fn = _sl.replace_with_retry
+    except Exception:
+        from contextlib import nullcontext
 
+        lock_ctx = nullcontext()
+        replace_fn = os.replace
+
+    try:
         file_path.parent.mkdir(parents=True, exist_ok=True)
-        with file_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(snapshot, separators=(",", ":")) + "\n")
-        return True
+        with lock_ctx:
+            prev = _read_last_snapshot(file_path)
+            if prev is not None:
+                prev_ms = _parse_iso_ms(prev.get("capturedAt"))
+                next_ms = _parse_iso_ms(snapshot.get("capturedAt"))
+                elapsed_s = ((next_ms - prev_ms) / 1000.0) if (prev_ms and next_ms) else heartbeat_s
+                if not _snapshots_have_meaningful_delta(prev, snapshot) and elapsed_s < heartbeat_s:
+                    return False
+
+            if file_path.is_file() and file_path.stat().st_size > MAX_SNAPSHOT_BYTES:
+                lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()[-KEEP_SNAPSHOT_LINES:]
+                tmp_path = file_path.with_suffix(file_path.suffix + f".tmp.{os.getpid()}")
+                try:
+                    tmp_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    replace_fn(tmp_path, file_path)
+                finally:
+                    try:
+                        if tmp_path.exists():
+                            tmp_path.unlink()
+                    except OSError:
+                        pass
+
+            with file_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(snapshot, separators=(",", ":")) + "\n")
+            return True
     except OSError:
         return False
 
@@ -480,7 +504,15 @@ def compute_quota_calibration(
                 if turn_pools[idx] != pool_name:
                     continue
                 turn = sorted_turns[idx]
-                wt_sum += int(turn.get("weightedBurnTokens") or 0)
+                turn_wt = int(turn.get("weightedBurnTokens") or 0)
+                if turn_wt <= 0:
+                    turn_wt = compute_weighted_burn_tokens(
+                        int(turn.get("freshInputTokens") or 0),
+                        int(turn.get("cacheReadTokens") or 0),
+                        int(turn.get("outputTokens") or 0),
+                        turn.get("modelLabel"),
+                    )
+                wt_sum += turn_wt
                 fresh_sum += int(turn.get("freshInputTokens") or 0)
                 cached_sum += int(turn.get("cacheReadTokens") or 0)
                 out_sum += int(turn.get("outputTokens") or 0)
@@ -573,7 +605,13 @@ def scan_language_server_log(
             "alerts": [],
         }
 
-    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    def _safe_mtime(p: Path) -> float:
+        try:
+            return p.stat().st_mtime
+        except OSError:
+            return 0.0
+
+    candidates.sort(key=_safe_mtime, reverse=True)
     target = candidates[0]
     try:
         size = target.stat().st_size
