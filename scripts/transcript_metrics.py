@@ -111,8 +111,10 @@ def redact_secrets(text: str) -> str:
 DEFAULT_WARN_TOKENS = _safe_int(os.environ.get("AGY_CONTEXT_WARN_TOKENS"), 120000)
 DEFAULT_URGENT_TOKENS = _safe_int(os.environ.get("AGY_CONTEXT_URGENT_TOKENS"), 160000)
 DEFAULT_EOF_CHUNK_TOKENS = _safe_int(os.environ.get("AGY_CONTEXT_EOF_TOKENS"), 140000)
-# Hard KV-cache TTL cliff shown in the UI countdown; never below the learned gap threshold.
+# Hard RAM KV-cache TTL cliff shown in the UI countdown; never below the learned gap threshold.
 DEFAULT_CACHE_TTL_CLIFF_S = _safe_int(os.environ.get("AGY_CACHE_TTL_CLIFF_S"), 300)
+# Gemini 4 Durable Implicit Caching SSD TTL (12h = 43,200s) for neon, carbon, and hydrogen.
+DEFAULT_DURABLE_SSD_TTL_S = _safe_int(os.environ.get("AGY_DURABLE_SSD_TTL_S"), tl.DEFAULT_DURABLE_SSD_TTL_S)
 DEFAULT_LOOP_STEPS = _safe_int(os.environ.get("AGY_LOOP_MAX_STEPS"), 25)
 DEFAULT_COMPACTION_CEILING = _safe_int(os.environ.get("AGY_COMPACTION_CEILING"), 200000)
 _BLOAT_FLOOR_TOKENS = 300_000
@@ -236,6 +238,33 @@ def _resolve_pricing(model: str) -> tuple[float, float, float, str]:
 def _cache_min_floor(model: str) -> int:
     """Return implicit context-cache minimum token threshold per model family."""
     return tl.cache_min_floor(model)
+
+
+def is_durable_ssd_model(model: str) -> bool:
+    """Return True for Gemini 4 models supporting 12h Durable Implicit SSD Caching."""
+    return tl.is_durable_ssd_model(model)
+
+
+def _is_durable_ssd_hit(model: str, cache_read_tokens: int, gap_s: float | None) -> bool:
+    """Return True when Gemini 4 restores cache_read_tokens > 0 after a >300s idle gap (<=12h)."""
+    return bool(
+        is_durable_ssd_model(model)
+        and cache_read_tokens > 0
+        and gap_s is not None
+        and float(gap_s) > float(DEFAULT_CACHE_TTL_CLIFF_S)
+        and float(gap_s) <= float(DEFAULT_DURABLE_SSD_TTL_S)
+    )
+
+
+def _preserves_high_cache_read(cache_read_tokens: int, total_context_tokens: int, floor_tokens: int) -> bool:
+    """Return True when a turn preserves substantial cached prefix (e.g., Interactions API updates)."""
+    if cache_read_tokens <= 0:
+        return False
+    if cache_read_tokens >= max(floor_tokens * 4, 16_384):
+        return True
+    if cache_read_tokens >= floor_tokens and total_context_tokens > 0:
+        return (cache_read_tokens / total_context_tokens) >= 0.35
+    return False
 
 
 def _extract_thinking_level(model: str) -> str:
@@ -967,6 +996,16 @@ def _compute_why_changed(
             "title": f"Why it changed: Switched to {to_model}",
             "detail": f"Model switched from {latest_model_switch.get('from', 'previous')} ({warmth}).",
         }
+    if latest.get("durable_ssd_hit") and cur_cached > 0:
+        away_str = f"{int(round(gap / 60))} min" if gap and gap >= 90 else f"{int(round(gap or 0))}s"
+        return {
+            "kind": "durable_ssd_hit",
+            "title": "Why it changed: Warm SSD cache restore",
+            "detail": (
+                f"After a {away_str} gap (>{DEFAULT_CACHE_TTL_CLIFF_S}s RAM KV-cache cliff), Gemini 4 restored "
+                f"{cur_cached:,} tokens from 12h Durable SSD cache."
+            ),
+        }
     if cur_cached == 0 and prev_cached >= 10_000:
         if gap is not None and float(gap) >= gap_threshold:
             away_str = f"{int(round(gap / 60))} min" if gap >= 90 else f"{int(round(gap))}s"
@@ -1298,7 +1337,9 @@ class _TurnWalk:
     cache_miss_attribution: Any
     chrono_nodes: Any
     consec_sig: Any
+    durable_ssd_hits: Any
     idx: Any
+    latest_durable_ssd_hit: Any
     latest_model_switch: Any
     latest_tps: Any
     latest_ttft_s: Any
@@ -1363,6 +1404,8 @@ def _walk_planner_turns(
     prefix_invalidation_detail: tuple[int, int] | None = None
     server_cache_reset_suspected = False
     cache_miss_attribution: dict[str, Any] | None = None
+    durable_ssd_hits = 0
+    latest_durable_ssd_hit: dict[str, Any] | None = None
     roi_tool_turns = 0
     roi_edit_turns = 0
     roi_error_turns = 0
@@ -1461,11 +1504,24 @@ def _walk_planner_turns(
             t_gap = round(cur_ts - prev_ts, 1)
         prev_ts = cur_ts if cur_ts is not None else prev_ts
 
+        is_ssd_hit = _is_durable_ssd_hit(p_model, p_cached, t_gap)
+        if is_ssd_hit:
+            durable_ssd_hits += 1
+            latest_durable_ssd_hit = {
+                "turn": idx,
+                "gap_s": t_gap,
+                "cache_read_tokens": p_cached,
+                "model": p_model,
+            }
+
         if (
             not is_first_post_compaction
             and prev_cached is not None
             and prev_cached >= p_floor
-            and (p_cached == 0 or p_cached < prev_cached * 0.5)
+            and (
+                p_cached == 0
+                or (p_cached < prev_cached * 0.5 and not _preserves_high_cache_read(p_cached, p_ctx, p_floor))
+            )
             and (t_gap is None or t_gap < gap_threshold)
             and not model_switched
             and (prev_ctx is None or p_ctx >= prev_ctx * 0.8)
@@ -1542,6 +1598,8 @@ def _walk_planner_turns(
             status, status_rank = "Loop", 4
         elif p_cached == 0 and p_ctx >= _cache_min_floor(p_model):
             status, status_rank = "Cache Miss", 3
+        elif is_ssd_hit:
+            status, status_rank = "Healthy", 1
         elif t_gap is not None and t_gap >= gap_threshold and p_ctx >= 30000:
             status, status_rank = "TTL Risk", 2
         else:
@@ -1564,6 +1622,7 @@ def _walk_planner_turns(
                 "cold_cache_penalty_usd": t_penalty,
                 "status": status,
                 "status_rank": status_rank,
+                "durable_ssd_hit": is_ssd_hit,
                 "delta_tokens": delta_tokens,
                 "payload_chips": payload_chips,
             }
@@ -1574,7 +1633,9 @@ def _walk_planner_turns(
         cache_miss_attribution=cache_miss_attribution,
         chrono_nodes=chrono_nodes,
         consec_sig=consec_sig,
+        durable_ssd_hits=durable_ssd_hits,
         idx=idx,
+        latest_durable_ssd_hit=latest_durable_ssd_hit,
         latest_model_switch=latest_model_switch,
         latest_tps=latest_tps,
         latest_ttft_s=latest_ttft_s,
@@ -2087,8 +2148,19 @@ def _build_core_alerts(
             f"at {total_context:,} context tokens{cause_tag}. Check for 30m idle wakeups or high/xhigh cache drops.{switch_note}"
         )
 
+    latest_ssd_hit_obj = getattr(walk, "latest_durable_ssd_hit", None)
+    latest_ssd_hit = bool(
+        latest_ssd_hit_obj
+        and latest_ssd_hit_obj.get("turn") == len(walk.chrono_nodes)
+    )
     if not compaction_pending_turn and gap_seconds is not None and gap_seconds >= gap_threshold and total_context >= 30000:
-        if not use_cooldowns or tl.check_and_mark_gap_warning(resolved_conv_id or "", db_path=db_path):
+        if latest_ssd_hit:
+            if not use_cooldowns or tl.check_and_mark_gap_warning(resolved_conv_id or "", db_path=db_path):
+                alerts.append(
+                    f"Warm SSD restore (durable_ssd_hit): {gap_seconds}s gap (> {DEFAULT_CACHE_TTL_CLIFF_S}s RAM KV-cache cliff) "
+                    f"restored {cached:,} cached tokens from 12h Durable SSD cache."
+                )
+        elif not use_cooldowns or tl.check_and_mark_gap_warning(resolved_conv_id or "", db_path=db_path):
             alerts.append(
                 f"Inter-turn gap was {gap_seconds}s (>= {gap_threshold:.0f}s learned KV-cache eviction window)."
             )
@@ -2100,10 +2172,16 @@ def _build_core_alerts(
         and total_context >= 30000
     ):
         if not use_cooldowns or tl.check_and_mark_gap_warning(resolved_conv_id or "", db_path=db_path):
-            alerts.append(
-                f"Idle gap before turn: {idle_since_last_turn_s}s since last response "
-                f"(>= {gap_threshold:.0f}s KV-cache eviction window). Expect cold-cache re-read on this turn."
-            )
+            if is_durable_ssd_model(model_name) and idle_since_last_turn_s <= DEFAULT_DURABLE_SSD_TTL_S:
+                alerts.append(
+                    f"Idle gap before turn: {idle_since_last_turn_s}s since last response "
+                    f"(>= {gap_threshold:.0f}s RAM KV-cache window; 12h Durable SSD cache remains warm)."
+                )
+            else:
+                alerts.append(
+                    f"Idle gap before turn: {idle_since_last_turn_s}s since last response "
+                    f"(>= {gap_threshold:.0f}s KV-cache eviction window). Expect cold-cache re-read on this turn."
+                )
 
     if scan.idle_30m_wakeup_detected:
         alerts.append(
@@ -2915,6 +2993,11 @@ def analyze_transcript(
         "inter_turn_gap_seconds": gap_seconds,
         "learned_gap_threshold_s": gap_threshold,
         "cache_ttl_cliff_s": int(max(float(DEFAULT_CACHE_TTL_CLIFF_S), float(gap_threshold))),
+        "durable_cache_ttl_s": DEFAULT_DURABLE_SSD_TTL_S if is_durable_ssd_model(model_name) else None,
+        "durable_ssd_hit": bool(
+            _tw.latest_durable_ssd_hit and _tw.latest_durable_ssd_hit.get("turn") == len(chrono_nodes)
+        ),
+        "durable_ssd_hits": _tw.durable_ssd_hits,
         "latest_turn_created_at": latest_created_at,
         "latest_turn_ts": latest_turn_ts,
         "zero_cache_streak": zero_cache_streak,

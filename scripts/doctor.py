@@ -18,6 +18,7 @@ PLUGIN_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import pricing_and_cost as pc  # noqa: E402
 import transcript_metrics as tm  # noqa: E402
 
 
@@ -71,6 +72,102 @@ def _check_hooks_health(plugin_root: Path | None = None) -> tuple[str, str]:
     if not runner.is_file():
         return "fail", f"Missing hook runner script: {runner}"
     return "ok", f"hooks.json valid ({hook_count} hook entries across {len(data)} namespace)"
+
+
+def _tail_transcript_models(transcript_path: Path, max_bytes: int = 65_536) -> list[str]:
+    """Read up to the last `max_bytes` of a transcript JSONL and return distinct model IDs."""
+    models: list[str] = []
+    seen: set[str] = set()
+    try:
+        with transcript_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+                fh.readline()  # discard partial first line
+            else:
+                fh.seek(0)
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return models
+    for line in chunk.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            node = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(node, dict):
+            continue
+        candidates = [node.get("model")]
+        meta = node.get("metadata")
+        if isinstance(meta, dict):
+            candidates.append(meta.get("model"))
+        for cand in candidates:
+            if isinstance(cand, str) and cand.strip() and cand.strip() not in seen:
+                seen.add(cand.strip())
+                models.append(cand.strip())
+    return models
+
+
+def _check_model_deprecations(
+    homes: list[Path],
+    recent: list[dict[str, Any]] | None = None,
+) -> tuple[str, str]:
+    """Check env vars, custom pricing configs, and recent transcripts for deprecated Gemini models."""
+    findings: dict[str, tuple[dict[str, Any], list[str]]] = {}
+
+    def _record(model_id: str, source: str) -> None:
+        info = pc.get_model_deprecation_info(model_id)
+        if not info:
+            return
+        canon = str(info["model"])
+        if canon not in findings:
+            findings[canon] = (info, [source])
+        elif source not in findings[canon][1]:
+            findings[canon][1].append(source)
+
+    for env_name in ("AGY_MODEL", "GEMINI_MODEL"):
+        val = os.environ.get(env_name, "").strip()
+        if val:
+            _record(val, f"env:{env_name}")
+
+    for root in homes:
+        pricing_path = root / "agy_scope_pricing.json"
+        if pricing_path.is_file():
+            try:
+                raw = json.loads(pricing_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    for key in raw:
+                        _record(str(key), pricing_path.name)
+            except Exception:
+                pass
+
+    if recent is None and homes:
+        try:
+            recent = tm.list_recent_conversations(limit=5)
+        except Exception:
+            recent = []
+
+    for conv in (recent or [])[:5]:
+        tp_raw = conv.get("transcript_path")
+        if not tp_raw:
+            continue
+        tp = Path(tp_raw)
+        if not tp.is_file():
+            continue
+        conv_id = str(conv.get("conversation_id") or tp.parent.parent.parent.name)
+        for model_id in _tail_transcript_models(tp):
+            _record(model_id, f"transcript:{conv_id[:12]}")
+
+    if findings:
+        parts = [
+            f"{m} (shutdown {info['shutdown_date']} -> {info['replacement']}; {', '.join(sources[:2])})"
+            for m, (info, sources) in findings.items()
+        ]
+        return "warn", "Deprecated model(s) detected: " + "; ".join(parts)
+    return "ok", "No deprecated models detected in env, pricing configs, or recent transcripts"
 
 
 def _check_python_launcher() -> tuple[str, str]:
@@ -130,9 +227,10 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
 
     # Antigravity homes & active transcript discovery
     homes = [h for h in tm.candidate_antigravity_homes() if h.is_dir()]
+    recent: list[dict[str, Any]] = []
     if homes:
         try:
-            recent = tm.list_recent_conversations(limit=1)
+            recent = tm.list_recent_conversations(limit=5)
         except Exception:
             recent = []
         freshest = recent[0].get("transcript_path") or recent[0].get("conversation_id") if recent else None
@@ -146,6 +244,10 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
             "status": "warn",
             "detail": "No Antigravity data directory found yet. Set ANTIGRAVITY_HOME if using a custom path.",
         })
+
+    # Deprecated model check
+    dep_status, dep_detail = _check_model_deprecations(homes, recent=recent)
+    checks.append({"name": "model_deprecations", "status": dep_status, "detail": dep_detail})
 
     # Rule bloat snapshot
     try:

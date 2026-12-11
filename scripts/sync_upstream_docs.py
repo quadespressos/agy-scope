@@ -72,6 +72,13 @@ CHANGELOG_SOURCE: dict[str, str] = {
     "url": "https://antigravity.google/docs/changelog.md",
 }
 
+GEMINI_CHANGELOG_SOURCE: dict[str, str] = {
+    "id": "gemini_api_changelog",
+    "name": "Gemini API Changelog",
+    "url": "https://aistudio.google.com/docs/changelog.md",
+    "web_url": "https://ai.google.dev/gemini-api/docs/changelog",
+}
+
 RSS_SOURCES: list[dict[str, Any]] = [
     {
         "id": "antigravity_blog",
@@ -142,6 +149,28 @@ RSS_SOURCES: list[dict[str, Any]] = [
             "coding",
             "code",
             "reasoning",
+        ],
+        "max_items": 15,
+    },
+    {
+        "id": "discuss_google_ai",
+        "name": "Google AI Developers Forum",
+        "url": "https://discuss.ai.google.dev/latest.rss",
+        "filter_keywords": [
+            "antigravity",
+            "gemini 4",
+            "acp",
+            "mcp",
+            "cli",
+            "hooks",
+            "quota",
+            "caching",
+            "cache",
+            "interactions api",
+            "deprecat",
+            "plugin",
+            "skill",
+            "swarm",
         ],
         "max_items": 15,
     },
@@ -263,6 +292,8 @@ IMPACT_RULES: list[dict[str, Any]] = [
             r"models?\.md|/docs/models",
             r"rate[- ]?limit",
             r"token",
+            r"deprecat|shutting down",
+            r"interactions api",
         ],
         "targets": [
             "scripts/pricing_and_cost.py",
@@ -569,6 +600,103 @@ def parse_changelog_md(content: str, max_per_product: int = 8) -> dict[str, list
     return products
 
 
+_GEMINI_CL_HEADING_RE = re.compile(
+    r'^##\s+([A-Z][a-z]+\s+\d{1,2},\s+\d{4})(?:\s+\{%\s*id="([^"]+)"\s*%\})?'
+)
+_GEMINI_CL_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+
+
+def parse_gemini_changelog_md(content: str, max_entries: int = 12) -> dict[str, list[dict[str, Any]]]:
+    """Parse aistudio.google.com/docs/changelog.md into {'Gemini API': [...]} releases."""
+    releases: list[dict[str, Any]] = []
+    current_date: str | None = None
+    current_anchor: str = ""
+    current_bullets: list[str] = []
+    active_bullet: list[str] = []
+
+    def flush_bullet() -> None:
+        nonlocal active_bullet
+        if active_bullet:
+            text = " ".join(part.strip() for part in active_bullet if part.strip())
+            if text:
+                current_bullets.append(text)
+            active_bullet = []
+
+    def flush_date() -> None:
+        nonlocal current_date, current_anchor, current_bullets
+        flush_bullet()
+        if not current_date or not current_bullets or len(releases) >= max_entries:
+            current_date = None
+            current_anchor = ""
+            current_bullets = []
+            return
+        try:
+            iso_ver = dt.datetime.strptime(current_date, "%B %d, %Y").date().isoformat()
+        except ValueError:
+            iso_ver = current_date
+        url = (
+            f"{GEMINI_CHANGELOG_SOURCE['web_url']}#{current_anchor}"
+            if current_anchor
+            else GEMINI_CHANGELOG_SOURCE["web_url"]
+        )
+        topics: list[str] = []
+        for b in current_bullets:
+            m = _GEMINI_CL_BOLD_RE.search(b)
+            if m:
+                topics.append(m.group(1).strip().rstrip(":"))
+        headline = "; ".join(topics)[:140] if topics else (current_bullets[0][:140] if current_bullets else current_date)
+        summary = current_bullets[0][:240] if current_bullets else ""
+        text_blob = " ".join(current_bullets)
+        impact = classify_impact(f"Gemini API {current_date} {headline}", text_blob, url)
+        releases.append(
+            {
+                "version": iso_ver,
+                "url": url,
+                "date": current_date,
+                "headline": headline,
+                "summary": summary,
+                "improvements_count": len(current_bullets),
+                "fixes_count": 0,
+                "highlights": current_bullets[:10],
+                "priority": impact["priority"],
+                "categories": impact["categories"],
+                "targets": impact["targets"],
+                "sha256": hashlib.sha256(text_blob.encode("utf-8")).hexdigest()[:12],
+            }
+        )
+        current_date = None
+        current_anchor = ""
+        current_bullets = []
+
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
+        hm = _GEMINI_CL_HEADING_RE.match(stripped)
+        if hm:
+            flush_date()
+            if len(releases) >= max_entries:
+                break
+            current_date = hm.group(1).strip()
+            current_anchor = (hm.group(2) or "").strip()
+            continue
+
+        if not current_date:
+            continue
+
+        # Top-level bullet (not indented sub-bullet)
+        if stripped.startswith("#"):
+            flush_bullet()
+            continue
+        if raw_line.startswith("* ") or raw_line.startswith("- "):
+            flush_bullet()
+            active_bullet = [re.sub(r"^[\*\-]\s+", "", stripped)]
+        elif active_bullet and stripped:
+            # Continuation line or sub-bullet belonging to current top-level bullet
+            active_bullet.append(stripped)
+
+    flush_date()
+    return {"Gemini API": releases} if releases else {}
+
+
 def _strip_html(text: str) -> str:
     cleaned = re.sub(r"<[^>]+>", " ", text or "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -734,6 +862,11 @@ def collect_live_state() -> dict[str, Any]:
             CHANGELOG_SOURCE["id"],
             CHANGELOG_SOURCE,
         )
+        futures[pool.submit(fetch_url, GEMINI_CHANGELOG_SOURCE["url"])] = (
+            "gemini_changelog",
+            GEMINI_CHANGELOG_SOURCE["id"],
+            GEMINI_CHANGELOG_SOURCE,
+        )
 
         for feed in RSS_SOURCES:
             futures[pool.submit(fetch_url, feed["url"])] = ("rss", feed["id"], feed)
@@ -752,7 +885,9 @@ def collect_live_state() -> dict[str, Any]:
                 if kind == "llms":
                     state["docs"][key] = parse_llms_txt(res)
                 elif kind == "changelog":
-                    state["changelog"] = parse_changelog_md(res)
+                    state["changelog"].update(parse_changelog_md(res))
+                elif kind == "gemini_changelog":
+                    state["changelog"].update(parse_gemini_changelog_md(res))
                 elif kind == "rss":
                     state["rss_posts"][key] = parse_rss_or_atom(
                         res,
@@ -792,8 +927,13 @@ def merge_preserving_on_error(prev: dict[str, Any], curr: dict[str, Any]) -> dic
             continue
         if kind == "llms" and src not in merged["docs"] and src in prev.get("docs", {}):
             merged["docs"][src] = prev["docs"][src]
-        elif kind == "changelog" and not merged["changelog"] and prev.get("changelog"):
-            merged["changelog"] = prev["changelog"]
+        elif kind == "changelog":
+            for prod, rels in prev.get("changelog", {}).items():
+                if prod != "Gemini API" and prod not in merged["changelog"]:
+                    merged["changelog"][prod] = rels
+        elif kind == "gemini_changelog":
+            if "Gemini API" not in merged["changelog"] and "Gemini API" in prev.get("changelog", {}):
+                merged["changelog"]["Gemini API"] = prev["changelog"]["Gemini API"]
         elif kind == "rss" and src not in merged["rss_posts"] and src in prev.get("rss_posts", {}):
             merged["rss_posts"][src] = prev["rss_posts"][src]
         elif kind == "github" and src not in merged["github_repos"] and src in prev.get("github_repos", {}):

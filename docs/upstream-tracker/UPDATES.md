@@ -4,6 +4,170 @@ Run `python3 scripts/sync_upstream_docs.py` anytime to check for new Google Anti
 
 ---
 
+## 2026-12-10 — Upstream Sync (`2026-12-10T21:34:38Z`)
+
+- Docs added: **186** | Docs removed: **159** | New changelog releases: **13** | New blog posts: **25** | GitHub updates: **6**
+
+### Prioritized `agy-scope` Optimization & Review Queue
+
+- [ ] **`[CRITICAL]`** [\[blog\_google\_ai\] Search Live adds new visual responses for your voice conversations.](https://blog.google/products-and-platforms/products/search/search-live-visual-responses-gemini-4-live/) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [\[blog\_google\_ai\] Try your Google AI Ultra plan in eligible coding agents](https://blog.google/innovation-and-ai/technology/developers-tools/google-ai-ultra-eligible-coding-agents/) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [\[discuss\_google\_ai\] # \[Feature Request\] Habit-Driven Sparse Skill Activation & Lifecycle Hooks for Antigravity](https://discuss.ai.google.dev/t/feature-request-habit-driven-sparse-skill-activation-lifecycle-hooks-for-antigravity/212131) — review `hooks.json`, `scripts/hook_runner.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [\[discuss\_google\_ai\] Feature Request: Claimable / Bankable Quota Resets with an Expiration Date](https://discuss.ai.google.dev/t/feature-request-claimable-bankable-quota-resets-with-an-expiration-date/212144) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [\[discuss\_google\_ai\] Gemini Enterprise pay-as-you-go plan is giving 429 RESOURCE\_EXHAUSTED (LLM\_OVERLOADED)](https://discuss.ai.google.dev/t/gemini-enterprise-pay-as-you-go-plan-is-giving-429-resource-exhausted-llm-overloaded/212153) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [\[discuss\_google\_ai\] Gemini Lineup Feedback & Feature Request](https://discuss.ai.google.dev/t/gemini-lineup-feedback-feature-request/212142) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py`
+- [ ] **`[CRITICAL]`** [\[discuss\_google\_ai\] Google AI Pro (5 TB) via Jio shows as "Google AI Pro · Trial" in Antigravity IDE — Paid Pro models locked](https://discuss.ai.google.dev/t/google-ai-pro-5-tb-via-jio-shows-as-google-ai-pro-trial-in-antigravity-ide-paid-pro-models-locked/212135) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [\[discuss\_google\_ai\] One-Click "Continue with Google" Authorization & User-Billed Quota for Third-Party Gemini API Apps](https://discuss.ai.google.dev/t/one-click-continue-with-google-authorization-user-billed-quota-for-third-party-gemini-api-apps/212139) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Antigravity App v2.39.0: Conversation forking, personal Gemini API keys, redesigned sidebar, and consolidated permissions](https://antigravity.google/releases?tab=hub&version=2.39.0) — review `hooks.json`, `scripts/hook_runner.py`, `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py`, `scripts/pane_state.py`, `ui/viewer.html`, `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-11-10: Gemini 4 Carbon (\`gemini-4-carbon\`) generally available (GA)](https://ai.google.dev/gemini-api/docs/changelog#11-10-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-11-11: Gemini Decision 1 and the Decisions API](https://ai.google.dev/gemini-api/docs/changelog#11-11-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-11-12: Gemini 4 Hydrogen (\`gemini-4-hydrogen\`) generally available (GA)](https://ai.google.dev/gemini-api/docs/changelog#11-12-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-11-17: Voice editing in Gemini 3.5 Transcribe](https://ai.google.dev/gemini-api/docs/changelog#11-17-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-11-18: Gemini 4 Neon (\`gemini-4-neon\`) generally available (GA); Multimodal file processing and slicing](https://ai.google.dev/gemini-api/docs/changelog#11-18-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-11-19: Genie 4 (\`genie-4\`) generally available (GA); Tool retrieval (Preview)](https://ai.google.dev/gemini-api/docs/changelog#11-19-2026) — review `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py`, `scripts/pane_state.py`, `ui/viewer.html`, `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-12-01: Gemini 4 Argon deprecation; Gemini 2.5 Pro deprecation and automatic routing; Gemini 2.5 Flash deprecation and automatic routing; Gemini 4 C](https://ai.google.dev/gemini-api/docs/changelog#12-01-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-12-02: Gemini 4 Live (\`gemini-4-live\`); Gemini 4 Live Translate (\`gemini-4-live-translate\`)](https://ai.google.dev/gemini-api/docs/changelog#12-02-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-12-03: Mid-conversation system instructions (Public Preview)](https://ai.google.dev/gemini-api/docs/changelog#12-03-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-12-04: Durable implicit caching (SSD) for Gemini 4 models](https://ai.google.dev/gemini-api/docs/changelog#12-04-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-12-08: Managed Agents Dashboard in Google AI Studio; Gemini Nano Banana 3 (\`gemini-nano-banana-3\`) generally available (GA); Lyria RealTime depreca](https://ai.google.dev/gemini-api/docs/changelog#12-08-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py`
+- [ ] **`[CRITICAL]`** [Gemini API 2026-12-10: Gemini Transcribe 1 (\`gemini-transcribe-1\`); Gemini Transcribe Live 1 (\`gemini-transcribe-live-1\`); Gemini Omni 1.1 Flash deprecation](https://ai.google.dev/gemini-api/docs/changelog#12-10-2026) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [New doc (antigravity\_llms): AI credits command (/credits)](https://antigravity.google/docs/cli/commands/credits/) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+- [ ] **`[CRITICAL]`** [New doc (antigravity\_llms): Antigravity SDK](https://antigravity.google/product/antigravity-sdk/) — review `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py`, `scripts/pane_state.py`, `ui/viewer.html`
+- [ ] **`[CRITICAL]`** [New doc (antigravity\_llms): Build plugins](https://antigravity.google/docs/build-plugins/) — review `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py`, `scripts/pane_state.py`, `ui/viewer.html`
+- [ ] **`[CRITICAL]`** [New doc (antigravity\_llms): CLI AI credits](https://antigravity.google/docs/cli/credits/) — review `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py`, `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py`, `rules/AGENTS.md`, `skills/agy-scope/SKILL.md`
+
+### New Antigravity Changelog Releases
+
+- **Antigravity App [v2.39.0](https://antigravity.google/releases?tab=hub&version=2.39.0)** (December 8, 2026) — Conversation forking, personal Gemini API keys, redesigned sidebar, and consolidated permissions
+  - Enabled conversation forking for local desktop conversations. Open Fork Conversation on any completed turn, or select Fork from the conversation header or left sidebar menu, to choose Fork in Current Folder or Fork in New Git Worktree (for Git repositories), with a Forked from banner to return to or
+  - Enabled personal Gemini API keys in Settings under Models \> API Keys on personal Google Accounts, letting you route local conversations and commit message generation directly through the Gemini Developer API after relaunching the app.
+  - Consolidated the Default and Request Review permission presets into a single default Request Review preset alongside Auto and Turbo, running commands inside the terminal sandbox when available and asking before sensitive operations (or before every command when the sandbox is unavailable).
+  - Enabled Agent Plugins 1.1.0 support in the desktop app, including portable hooks.json hooks and 1.1.0 MCP server definitions.
+- **Gemini API [2026-12-10](https://ai.google.dev/gemini-api/docs/changelog#12-10-2026)** (December 10, 2026) — Gemini Transcribe 1 (\`gemini-transcribe-1\`); Gemini Transcribe Live 1 (\`gemini-transcribe-live-1\`); Gemini Omni 1.1 Flas
+  - \*\*Gemini Transcribe 1 (\`gemini-transcribe-1\`)\*\*: Released \[Gemini Transcribe 1\](/docs/models/gemini-transcribe-1) on the \[Interactions API\](/docs/transcribe) and \[\`generateContent\`\](/docs/transcribe?generate-content=true) API as a drop-in upgrade from \`gemini-3.5-transcribe\`. Supports up to 8 hours
+  - \*\*Gemini Transcribe Live 1 (\`gemini-transcribe-live-1\`)\*\*: Released \[Gemini Transcribe Live 1\](/docs/models/gemini-transcribe-live-1) on the \[Gemini Live API\](/docs/live-api/live-transcribe) as a drop-in upgrade from \`gemini-3.5-transcribe-live\`. Delivers lower turn-taking latency, improved 8 kHz (\`
+  - \*\*Gemini Omni 1.1 Flash deprecation\*\*: \`gemini-omni-1.1-flash\` is \[deprecated\](/docs/deprecations#gemini-omni-flash-deprecated-models) and is no longer available to select in Google AI Studio. Effective December 10, 2026, API requests to \`gemini-omni-1.1-flash\` route to \[\`gemini-omni-1.2-flash\`\](/do
+- **Gemini API [2026-12-08](https://ai.google.dev/gemini-api/docs/changelog#12-08-2026)** (December 8, 2026) — Managed Agents Dashboard in Google AI Studio; Gemini Nano Banana 3 (\`gemini-nano-banana-3\`) generally available (GA); Ly
+  - \*\*Managed Agents Dashboard in Google AI Studio\*\*: Launched the \[Managed Agents Dashboard\](https://aistudio.google.com/agent-dashboard) (\*\*Observe \> Agents\*\*) to observe, configure, trigger, and debug API-deployed Gemini Managed Agents per Google Cloud project. Inspect multi-turn \*\*Interactions\*\* (in
+  - \*\*Gemini Nano Banana 3 (\`gemini-nano-banana-3\`) generally available (GA)\*\*: Released \[Gemini Nano Banana 3\](/docs/models/gemini-nano-banana-3) (\`gemini-nano-banana-3\`) on the \[paid tier\](/docs/billing) (no Free tier) for image generation and editing with the \[Interactions API\](/docs/interactions-ove
+  - \*\*Lyria RealTime deprecation\*\*: \[\`lyria-realtime-exp\`\](/docs/models/lyria-realtime-exp) is \[deprecated\](/docs/deprecations#lyria-preview-models) and will shut down on December 15, 2026. Starting on that date, Lyria RealTime will no longer be available in the Gemini API or Google AI Studio. API reque
+- **Gemini API [2026-12-04](https://ai.google.dev/gemini-api/docs/changelog#12-04-2026)** (December 4, 2026) — Durable implicit caching (SSD) for Gemini 4 models
+  - \*\*Durable implicit caching (SSD) for Gemini 4 models\*\*: Gemini 4 models can now store evicted implicit cache prefixes in encrypted durable storage (SSD) for up to 12 hours to increase cache hit rates, at no extra storage fee. Projects with an approved zero data retention (ZDR) exception remain on in
+- **Gemini API [2026-12-03](https://ai.google.dev/gemini-api/docs/changelog#12-03-2026)** (December 3, 2026) — Mid-conversation system instructions (Public Preview)
+  - \*\*Mid-conversation system instructions (Public Preview)\*\*: The Interactions API now supports \`system\_input\` steps (\`v1beta\`). Send new system instructions or update function tools (\`added\_tools\` and \`removed\_tools\`) mid-conversation without invalidating the prompt cache. Mid-conversation system inst
+- **Gemini API [2026-12-02](https://ai.google.dev/gemini-api/docs/changelog#12-02-2026)** (December 2, 2026) — Gemini 4 Live (\`gemini-4-live\`); Gemini 4 Live Translate (\`gemini-4-live-translate\`)
+  - \*\*Gemini 4 Live (\`gemini-4-live\`)\*\*: Released \[Gemini 4 Live\](/docs/models/gemini-4-live) (\`gemini-4-live\`) on the \[Gemini Live API\](/docs/live-api). It unifies fast default dialogue and deeper background reasoning on one endpoint. Omit \`thinking\_level\` (or set \`MINIMAL\`) for over 3x faster Time to
+  - \*\*Gemini 4 Live Translate (\`gemini-4-live-translate\`)\*\*: Released \[Gemini 4 Live Translate\](/docs/models/gemini-4-live-translate) (\`gemini-4-live-translate\`) on the \[Gemini Live API\](/docs/live-api) for real-time speech-to-speech translation across more than 70 languages (4,900+ language pairs). Ini
+- **Gemini API [2026-12-01](https://ai.google.dev/gemini-api/docs/changelog#12-01-2026)** (December 1, 2026) — Gemini 4 Argon deprecation; Gemini 2.5 Pro deprecation and automatic routing; Gemini 2.5 Flash deprecation and automatic
+  - \*\*Gemini 4 Argon deprecation\*\*: \[\`gemini-4-argon\`\](/docs/models/gemini-4-argon) is \[deprecated\](/docs/deprecations#gemini-4-models). Effective December 15, 2026, Gemini 4 Argon will no longer be available to select in Google AI Studio. All API requests to \`gemini-4-argon\` will automatically route to
+  - \*\*Gemini 2.5 Pro deprecation and automatic routing\*\*: \[\`gemini-2.5-pro\`\](/docs/models/gemini-2.5-pro) is \[deprecated\](/docs/deprecations#gemini-2.5-pro-models). Effective December 1, 2026, API requests to \`gemini-2.5-pro\` automatically route to \[\`gemini-3.8-flash\`\](/docs/models/gemini-3.8-flash) at
+  - \*\*Gemini 2.5 Flash deprecation and automatic routing\*\*: \[\`gemini-2.5-flash\`\](/docs/models/gemini-2.5-flash) is \[deprecated\](/docs/deprecations#gemini-2.5-flash-models). Effective December 1, 2026, API requests to \`gemini-2.5-flash\` automatically route to \[\`gemini-3.5-flash-lite\`\](/docs/models/gemini
+  - \*\*Gemini 4 Carbon and Gemini 4 Argon standard pricing\*\*: The introductory pricing period for \[Gemini 4 Carbon\](/docs/models/gemini-4-carbon) (\`gemini-4-carbon\`) and \[Gemini 4 Argon\](/docs/models/gemini-4-argon) (\`gemini-4-argon\`) ended on November 30, 2026. Standard paid-tier rates are now $4.00 per
+- **Gemini API [2026-11-19](https://ai.google.dev/gemini-api/docs/changelog#11-19-2026)** (November 19, 2026) — Genie 4 (\`genie-4\`) generally available (GA); Tool retrieval (Preview)
+  - \*\*Genie 4 (\`genie-4\`) generally available (GA)\*\*: Released \[Genie 4\](/docs/models/genie-4) (\`genie-4\`) on the \[Interactions API\](/docs/genie) (\`v1beta\`) for real-time interactive world generation, streaming steerable 24 fps 16:9 video with synchronized 48 kHz stereo audio over WebRTC and WebSockets.
+  - \*\*Tool retrieval (Preview)\*\*: The Interactions API can now search your tool library and load function schemas on demand, so large tool sets no longer have to be sent in full on every request. Mark tools with \`defer\_loading: true\` and add a \`{"type": "tool\_search"}\` tool to let Gemini retrieve schema
+- **Gemini API [2026-11-18](https://ai.google.dev/gemini-api/docs/changelog#11-18-2026)** (November 18, 2026) — Gemini 4 Neon (\`gemini-4-neon\`) generally available (GA); Multimodal file processing and slicing
+  - \*\*Gemini 4 Neon (\`gemini-4-neon\`) generally available (GA)\*\*: Released \[Gemini 4 Neon\](/docs/models/gemini-4-neon) (\`gemini-4-neon\`), bringing frontier-level intelligence with fast end-to-end task completion across complex software engineering, knowledge work, and science workflows. Available on the
+  - \*\*Multimodal file processing and slicing\*\*: You can now pass Microsoft Office and OpenDocument files (Word, PowerPoint, and Excel) directly to the Gemini API, and slice documents, spreadsheets, videos, and audio in user prompts and \[function responses\](/docs/function-calling#file-inspection-options)
+- **Gemini API [2026-11-17](https://ai.google.dev/gemini-api/docs/changelog#11-17-2026)** (November 17, 2026) — Voice editing in Gemini 3.5 Transcribe
+  - \*\*Voice editing in Gemini 3.5 Transcribe\*\*: \[\`gemini-3.5-transcribe\`\](/docs/models/gemini-3.5-transcribe) and \`gemini-3.5-transcribe-live\` now support voice-driven editing, rewriting, and formatting of dictated speech or pre-existing text (\`source\_text\`). See the \[Audio transcription\](/docs/transcri
+- **Gemini API [2026-11-12](https://ai.google.dev/gemini-api/docs/changelog#11-12-2026)** (November 12, 2026) — Gemini 4 Hydrogen (\`gemini-4-hydrogen\`) generally available (GA)
+  - \*\*Gemini 4 Hydrogen (\`gemini-4-hydrogen\`) generally available (GA)\*\*: Released \[Gemini 4 Hydrogen\](/docs/models/gemini-4-hydrogen) (\`gemini-4-hydrogen\`), bringing cutting-edge intelligence to everyone, with speed and efficiency for everyday coding and agentic workflows. Available on the free tier an
+- **Gemini API [2026-11-11](https://ai.google.dev/gemini-api/docs/changelog#11-11-2026)** (November 11, 2026) — Gemini Decision 1 and the Decisions API
+  - \*\*Gemini Decision 1 and the Decisions API\*\*: Released \[Gemini Decision 1\](/docs/models/gemini-decision-1) (\`gemini-decision-1\`) and the \[Decisions API\](/docs/decisions-api) for fast, calibrated binary, categorical, and rubric decisions across text, images, audio, video, and PDFs with zero output tok
+
+### GitHub Repo Updates
+
+- **[google-antigravity/antigravity-cli](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28)**: release 1.5.28 (2026-12-10) | commit `65aa749fb1` (2026-12-10): Update CHANGELOG.md for 1.5.28
+- **[google-antigravity/antigravity-sdk-python](https://github.com/google-antigravity/antigravity-sdk-python)**: no release tag | commit `97c5c53d07` (2026-11-18): No public description
+- **[google-gemini/gemini-skills](https://github.com/google-gemini/gemini-skills)**: no release tag | commit `a57b3f3be7` (2026-12-10): Merge pull request #108 from google-gemini/feat/gemini-transcribe-1
+- **[googleapis/python-genai](https://github.com/googleapis/python-genai/releases/tag/v3.9.0)**: release v3.9.0 (2026-12-09) | commit `4ad3c0e30c` (2026-12-09): chore(main): release 3.9.0 (#3487)
+- **[google-gemini/gemini-api-cli](https://github.com/google-gemini/gemini-api-cli/releases/tag/v0.7.0)**: release v0.7.0 (2026-12-09) | commit `631d18257f` (2026-12-10): docs(skill): restore embedded gemini-api-cli SKILL.md after SDK regeneration
+- **[googleapis/js-genai](https://github.com/googleapis/js-genai/releases/tag/v3.9.0)**: release v3.9.0 (2026-12-09) | commit `1bf7b19a8f` (2026-12-09): chore(main): release 3.9.0 (#2269)
+
+### Documentation Index Changes
+
+- **ADDED** `REFERENCE` [Homepage](https://antigravity.google/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Download for macOS](https://antigravity.google/download/?os=mac) (antigravity_llms / Core pages)
+- **ADDED** `HIGH` [Download for Windows](https://antigravity.google/download/?os=windows) (antigravity_llms / Core pages)
+- **ADDED** `HIGH` [Download for Linux](https://antigravity.google/download/?os=linux) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Download for Googlebook](https://antigravity.google/download/?os=googlebook) (antigravity_llms / Core pages)
+- **ADDED** `CRITICAL` [Pricing](https://antigravity.google/pricing/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Changelog](https://antigravity.google/docs/changelog/) (antigravity_llms / Documentation / Changelog)
+- **ADDED** `REFERENCE` [Support](https://antigravity.google/support/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Privacy](https://antigravity.google/privacy/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Terms](https://antigravity.google/terms/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Releases](https://antigravity.google/releases/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Newsletter](https://antigravity.google/newsletter/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Press](https://antigravity.google/press/) (antigravity_llms / Core pages)
+- **ADDED** `HIGH` [Product directory](https://antigravity.google/product/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Use cases directory](https://antigravity.google/use-cases/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Organization interest form](https://antigravity.google/interest-form/) (antigravity_llms / Core pages)
+- **ADDED** `REFERENCE` [Antigravity App](https://antigravity.google/product/antigravity-2/) (antigravity_llms / Products)
+- **ADDED** `REFERENCE` [IDE extensions](https://antigravity.google/docs/ide/extensions/) (antigravity_llms / Documentation / Antigravity for IDEs)
+- **ADDED** `HIGH` [Antigravity CLI](https://antigravity.google/product/antigravity-cli/) (antigravity_llms / Products)
+- **ADDED** `REFERENCE` [Antigravity IDE](https://antigravity.google/product/antigravity-ide/) (antigravity_llms / Products)
+- **ADDED** `CRITICAL` [Antigravity SDK](https://antigravity.google/product/antigravity-sdk/) (antigravity_llms / Products)
+- **ADDED** `HIGH` [Enterprise](https://antigravity.google/use-cases/enterprise/) (antigravity_llms / Use cases)
+- **ADDED** `REFERENCE` [Frontend](https://antigravity.google/use-cases/frontend/) (antigravity_llms / Use cases)
+- **ADDED** `REFERENCE` [Fullstack](https://antigravity.google/use-cases/fullstack/) (antigravity_llms / Use cases)
+- **ADDED** `REFERENCE` [Science](https://antigravity.google/use-cases/science/) (antigravity_llms / Use cases)
+- **ADDED** `HIGH` [Marketer](https://antigravity.google/use-cases/marketer/) (antigravity_llms / Use cases)
+- **ADDED** `REFERENCE` [Product Management](https://antigravity.google/use-cases/product-management/) (antigravity_llms / Use cases)
+- **ADDED** `REFERENCE` [Business Operations](https://antigravity.google/use-cases/business-operations/) (antigravity_llms / Use cases)
+- **ADDED** `REFERENCE` [Learning index](https://antigravity.google/api/learning-index.json) (antigravity_llms / Machine-readable APIs)
+- **ADDED** `HIGH` [Releases](https://antigravity.google/api/releases.json) (antigravity_llms / Machine-readable APIs)
+- **REMOVED** [Homepage](https://antigravity.google) (antigravity_llms / Core pages)
+- **REMOVED** [Download for macOS](https://antigravity.google/download) (antigravity_llms / Core pages)
+- **REMOVED** [Download for Linux](https://antigravity.google/download?os=linux) (antigravity_llms / Core pages)
+- **REMOVED** [Pricing](https://antigravity.google/pricing) (antigravity_llms / Core pages)
+- **REMOVED** [Changelog](https://antigravity.google/docs/changelog) (antigravity_llms / Documentation / Changelog)
+- **REMOVED** [Support](https://antigravity.google/support) (antigravity_llms / Core pages)
+- **REMOVED** [Privacy](https://antigravity.google/privacy) (antigravity_llms / Core pages)
+- **REMOVED** [Terms](https://antigravity.google/terms) (antigravity_llms / Core pages)
+- **REMOVED** [Releases](https://antigravity.google/releases) (antigravity_llms / Core pages)
+- **REMOVED** [Newsletter](https://antigravity.google/newsletter) (antigravity_llms / Core pages)
+- **REMOVED** [Press](https://antigravity.google/press) (antigravity_llms / Core pages)
+- **REMOVED** [Product directory](https://antigravity.google/product) (antigravity_llms / Core pages)
+- **REMOVED** [Use cases directory](https://antigravity.google/use-cases) (antigravity_llms / Core pages)
+- **REMOVED** [Organization interest form](https://antigravity.google/interest-form) (antigravity_llms / Core pages)
+- **REMOVED** [Antigravity App](https://antigravity.google/product/antigravity-2) (antigravity_llms / Products)
+- **REMOVED** [IDE extensions](https://antigravity.google/docs/ide/extensions) (antigravity_llms / Documentation / Antigravity for IDEs)
+- **REMOVED** [Antigravity CLI](https://antigravity.google/product/antigravity-cli) (antigravity_llms / Products)
+- **REMOVED** [Antigravity IDE](https://antigravity.google/product/antigravity-ide) (antigravity_llms / Products)
+- **REMOVED** [Antigravity SDK](https://antigravity.google/product/antigravity-sdk) (antigravity_llms / Products)
+- **REMOVED** [Enterprise](https://antigravity.google/use-cases/enterprise) (antigravity_llms / Use cases)
+- **REMOVED** [Frontend](https://antigravity.google/use-cases/frontend) (antigravity_llms / Use cases)
+- **REMOVED** [Fullstack](https://antigravity.google/use-cases/fullstack) (antigravity_llms / Use cases)
+- **REMOVED** [Science](https://antigravity.google/use-cases/science) (antigravity_llms / Use cases)
+- **REMOVED** [Marketer](https://antigravity.google/use-cases/marketer) (antigravity_llms / Use cases)
+- **REMOVED** [Choose your Antigravity](https://antigravity.google/docs/overview) (antigravity_llms / Documentation / Get started)
+- **REMOVED** [Get started](https://antigravity.google/docs/getting-started) (antigravity_llms / Documentation / Get started)
+- **REMOVED** [Authenticate](https://antigravity.google/docs/install) (antigravity_llms / Documentation / Get started)
+- **REMOVED** [Choose a model](https://antigravity.google/docs/models) (antigravity_llms / Documentation / Get started)
+- **REMOVED** [Build with Google](https://antigravity.google/docs/build-with-google) (antigravity_llms / Documentation / Get started)
+- **REMOVED** [Commands and keyboard shortcuts cheat sheet](https://antigravity.google/docs/cheatsheet) (antigravity_llms / Documentation / Get started)
+
+### New Engineering & Product Blog Posts
+
+- `REFERENCE` (2026-12-08) **[Nano Banana 3 in Google Antigravity](https://antigravity.google/blog/nano-banana-3)** _(antigravity_blog)_
+- `CRITICAL` (2026-12-10) **[Search Live adds new visual responses for your voice conversations.](https://blog.google/products-and-platforms/products/search/search-live-visual-responses-gemini-4-live/)** _(blog_google_ai)_
+- `CRITICAL` (2026-12-09) **[Try your Google AI Ultra plan in eligible coding agents](https://blog.google/innovation-and-ai/technology/developers-tools/google-ai-ultra-eligible-coding-agents/)** _(blog_google_ai)_
+- `REFERENCE` (2026-12-08) **[See what worked in 2026 before you plan 2027, with Ask Advisor in Google Analytics.](https://blog.google/products/marketingplatform/analytics/end-of-year-analytics/)** _(blog_google_ai)_
+- `REFERENCE` (2026-12-07) **[Join Google and Kaggle’s new AI Evaluation Intensive](https://blog.google/innovation-and-ai/technology/developers-tools/kaggle-ai-evaluation-intensive-course-january-2027/)** _(blog_google_ai)_
+- `HIGH` (2026-12-10) **[Accurate, robust transcription for real-world audio](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-transcribe-1/)** _(blog_google_dev)_
+- `CRITICAL` (2026-12-09) **[Try your Google AI Ultra plan in eligible coding agents](https://blog.google/innovation-and-ai/technology/developers-tools/google-ai-ultra-eligible-coding-agents/)** _(blog_google_dev)_
+- `HIGH` (n/a) **[Declare AI agent workloads once and run them from your laptop to Kubernetes with AX](https://developers.googleblog.com/run-ai-agents-on-kubernetes-with-ax/)** _(developers_googleblog)_
+- `REFERENCE` (n/a) **[Announcing ADK for Kotlin 2.0: Graph-Based Workflows and Production-Ready Agents for the JVM](https://developers.googleblog.com/announcing-adk-for-kotlin-20-graph-based-workflows-and-production-ready-agents-for-the-jvm/)** _(developers_googleblog)_
+- `REFERENCE` (n/a) **[Securing machine-to-machine access to Gemini Enterprise agents](https://developers.googleblog.com/securing-machine-to-machine-access-to-gemini-enterprise-agents/)** _(developers_googleblog)_
+- `REFERENCE` (2026-12-10) **[Google AI Pro Subscriber: Antigravity Suspended After Following Gemini's Official Setup Advice](https://discuss.ai.google.dev/t/google-ai-pro-subscriber-antigravity-suspended-after-following-geminis-official-setup-advice/212154)** _(discuss_google_ai)_
+- `CRITICAL` (2026-12-10) **[Gemini Enterprise pay-as-you-go plan is giving 429 RESOURCE\_EXHAUSTED (LLM\_OVERLOADED)](https://discuss.ai.google.dev/t/gemini-enterprise-pay-as-you-go-plan-is-giving-429-resource-exhausted-llm-overloaded/212153)** _(discuss_google_ai)_
+- `HIGH` (2026-12-10) **[HTTP 403 Forbidden (ÜberProxy Error Code 69) — Antigravity routing external users to .sandbox.googleapis.com](https://discuss.ai.google.dev/t/http-403-forbidden-uberproxy-error-code-69-antigravity-routing-external-users-to-sandbox-googleapis-com/212146)** _(discuss_google_ai)_
+- `CRITICAL` (2026-12-10) **[Feature Request: Claimable / Bankable Quota Resets with an Expiration Date](https://discuss.ai.google.dev/t/feature-request-claimable-bankable-quota-resets-with-an-expiration-date/212144)** _(discuss_google_ai)_
+- `CRITICAL` (2026-12-10) **[Gemini Lineup Feedback & Feature Request](https://discuss.ai.google.dev/t/gemini-lineup-feedback-feature-request/212142)** _(discuss_google_ai)_
+
+---
+
 ## 2026-12-07 — Initial Baseline Sync (`2026-12-07T19:13:50Z`)
 
 - Docs added: **508** | Docs removed: **0** | New changelog releases: **40** | New blog posts: **88** | GitHub updates: **6**

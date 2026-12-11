@@ -943,6 +943,8 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             with _sl.file_lock(str(p) + ".lock"):
                 if p.exists():
                     p.unlink()
+            with _CACHE_LOCK:
+                _SUBAGENT_IDS_CACHE.clear()
         except OSError as exc:
             return _tool_error(f"Failed to clear killed-subagents ledger: {exc}")
         return {"content": [{"type": "text", "text": "Cleared killed-subagents ledger."}]}

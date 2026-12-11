@@ -990,6 +990,8 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
         f"Cache hit: {metrics.get('cache_hit_pct', 0.0)}%",
         f"Model: {metrics.get('model') or 'unknown'}",
     ]
+    if metrics.get("durable_ssd_hit"):
+        header_parts.append("SSD restore: durable_ssd_hit")
     cma = metrics.get("cache_miss_attribution") if isinstance(metrics.get("cache_miss_attribution"), dict) else None
     if cma and cma.get("cause") and (cma.get("is_latest_turn") or tm._safe_int(metrics.get("zero_cache_streak")) >= 2):
         header_parts.append(f"Miss: {cma['cause']}")

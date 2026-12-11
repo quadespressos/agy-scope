@@ -24,6 +24,8 @@ import pricing_and_cost as pc
 import home_paths as hp
 
 DEFAULT_GAP_THRESHOLD_S = 120.0
+DEFAULT_RAM_TTL_CLIFF_S = 300
+DEFAULT_DURABLE_SSD_TTL_S = 43_200  # 12h Gemini 4 Durable Implicit Caching
 MIN_SAMPLES_FOR_ADAPTIVE_GAP = 8
 DEFAULT_GAP_WARN_COOLDOWN_S = 120.0
 # Bump when session_prefix_cache gains columns that older rows cannot provide (forces one full rescan).
@@ -42,6 +44,27 @@ def cache_min_floor(model: str) -> int:
     if "gemini-2.5" in m:
         return 2_048
     return 15_000
+
+
+def is_durable_ssd_model(model: str) -> bool:
+    """Return True for Gemini 4 models supporting 12h Durable Implicit SSD Caching (neon, carbon, hydrogen)."""
+    m = (model or "").lower()
+    return any(k in m for k in ("neon", "carbon", "hydrogen"))
+
+
+def durable_ssd_ttl_s(model: str) -> int | None:
+    """Return the 12h (43,200s) durable SSD cache TTL for supported Gemini 4 models, else None."""
+    if not is_durable_ssd_model(model):
+        return None
+    raw = os.environ.get("AGY_DURABLE_SSD_TTL_S")
+    if raw is not None:
+        try:
+            val = int(float(raw))
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_DURABLE_SSD_TTL_S
 
 
 def _candidate_antigravity_homes() -> list[Path]:
@@ -1141,6 +1164,7 @@ def get_learned_insights(db_path: Path | None = None) -> dict[str, Any]:
                 "avg_uncached_input_tokens": uncached_tok,
                 "cache_misses": int(misses or 0),
                 "learned_gap_threshold_s": _compute_gap_threshold(gaps_by_model.get(str(model), [])),
+                "durable_ssd_ttl_s": durable_ssd_ttl_s(str(model)),
             }
         )
         low_m = str(model).lower()

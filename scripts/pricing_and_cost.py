@@ -12,9 +12,15 @@ from typing import Any, Callable
 # Estimated API-equivalent USD per 1M tokens: (input, cached_read, output, tier_label)
 # Aligned with Google Gemini Developer API pricing (Dec 2026; 95% implicit cache discount on Gemini 4)
 _MODEL_PRICING: list[tuple[tuple[str, ...], tuple[float, float, float, str]]] = [
+    (("3.5-flash-lite", "3.5_flash_lite"), (0.30, 0.03, 2.50, "Gemini 3.5 Flash-Lite")),
     (("flash-lite", "flash_lite"), (0.10, 0.025, 0.40, "Flash Lite")),
-    (("3.8-flash", "gemini-3.8-flash"), (0.75, 0.075, 3.75, "Gemini 3.8 Flash")),
+    (("3.8-flash", "gemini-3.8-flash", "3.6-flash", "gemini-3.6-flash"), (0.75, 0.075, 3.75, "Gemini 3.8 Flash")),
+    (("omni-1.2-flash", "gemini-omni-1.2-flash", "omni-flash"), (1.50, 0.15, 9.00, "Gemini Omni 1.2 Flash")),
     (("flash",), (0.30, 0.075, 2.50, "Flash")),
+    (("transcribe-live-1", "gemini-transcribe-live-1"), (2.50, 0.25, 15.00, "Gemini Transcribe Live 1")),
+    (("transcribe-1", "gemini-transcribe-1"), (1.25, 0.125, 7.50, "Gemini Transcribe 1")),
+    (("nano-banana-3", "gemini-nano-banana-3"), (1.50, 0.15, 7.50, "Gemini Nano Banana 3")),
+    (("genie-4",), (1.50, 0.15, 9.00, "Genie 4")),
     (("carbon", "argon"), (4.00, 0.20, 20.00, "Gemini 4 Carbon/Argon")),
     (("neon",), (3.00, 0.15, 15.00, "Gemini 4 Neon")),
     (("hydrogen",), (1.50, 0.075, 7.50, "Gemini 4 Hydrogen")),
@@ -22,6 +28,52 @@ _MODEL_PRICING: list[tuple[tuple[str, ...], tuple[float, float, float, str]]] = 
     (("pro", "gemini-4", "gemini-3", "gemini-2.5"), (1.25, 0.3125, 10.00, "Gemini Pro")),
 ]
 _DEFAULT_PRICING = (1.50, 0.075, 7.50, "Gemini 4 Hydrogen")
+
+_DEPRECATED_MODELS: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
+    (
+        "gemini-4-argon",
+        (),
+        {
+            "model": "gemini-4-argon",
+            "status": "deprecated",
+            "shutdown_date": "2026-12-15",
+            "replacement": "gemini-4-carbon",
+            "auto_routes": True,
+            "message": (
+                "gemini-4-argon is deprecated and shutting down on 2026-12-15 "
+                "(auto-routes to gemini-4-carbon; consider gemini-4-neon for faster responses)."
+            ),
+        },
+    ),
+    (
+        "gemini-2.5-pro",
+        (),
+        {
+            "model": "gemini-2.5-pro",
+            "status": "deprecated",
+            "shutdown_date": "2026-12-01",
+            "replacement": "gemini-3.8-flash",
+            "auto_routes": True,
+            "message": (
+                "gemini-2.5-pro was deprecated on 2026-12-01 and automatically routes to gemini-3.8-flash."
+            ),
+        },
+    ),
+    (
+        "gemini-2.5-flash",
+        ("gemini-2.5-flash-lite",),
+        {
+            "model": "gemini-2.5-flash",
+            "status": "deprecated",
+            "shutdown_date": "2026-12-01",
+            "replacement": "gemini-3.8-flash",
+            "auto_routes": True,
+            "message": (
+                "gemini-2.5-flash was deprecated on 2026-12-01 and automatically routes to gemini-3.8-flash."
+            ),
+        },
+    ),
+)
 
 # Claude first-party API USD per 1M tokens, resolved by parsed (family, major, minor) version rather
 # than exact model IDs. Versions not listed fall back to the family default, so a new Opus release lands
@@ -106,6 +158,25 @@ def split_effort_suffix(model: str) -> tuple[str, str]:
     if not hit:
         return m, ""
     return m[: hit.start()], hit.group(1).lower()
+
+
+def get_model_deprecation_info(model: str) -> dict[str, Any] | None:
+    """Return deprecation metadata for sunsetting/deprecated Gemini models, or None if current."""
+    raw = (model or "").strip().lower()
+    for pfx in ("models/", "google/"):
+        if raw.startswith(pfx):
+            raw = raw[len(pfx):]
+    raw = re.split(r"[@:]", raw, maxsplit=1)[0]
+    base, _ = split_effort_suffix(raw)
+    base = base.replace("_", "-")
+    if not base:
+        return None
+    for prefix, exclusions, info in _DEPRECATED_MODELS:
+        if any(base == ex or base.startswith(ex + "-") for ex in exclusions):
+            continue
+        if base == prefix or base.startswith(prefix + "-"):
+            return dict(info)
+    return None
 
 _CUSTOM_PRICING_CACHE: dict[tuple[str, str], tuple[float, list[tuple[tuple[str, ...], tuple[float, float, float, str]]]]] = {}
 _CUSTOM_PRICING_TTL_S = 30.0

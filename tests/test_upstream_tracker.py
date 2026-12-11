@@ -246,6 +246,53 @@ class TestUpstreamTracker(unittest.TestCase):
             text = p.read_text(encoding="utf-8")
             self.assertLess(text.index("2026-12-07"), text.index("2026-12-06"))
 
+    def test_parse_gemini_changelog_md_and_error_isolation(self) -> None:
+        sample = """# Release notes
+
+## December 10, 2026  {% id="12-10-2026" %}
+
+*   **Gemini Transcribe 1 (`gemini-transcribe-1`)**: Released on the
+    [Interactions API](/docs/transcribe).
+
+*   **Gemini Omni 1.1 Flash deprecation**: `gemini-omni-1.1-flash` is
+    deprecated effective December 10, 2026.
+
+## December 8, 2026  {% id="12-08-2026" %}
+
+*   **Managed Agents Dashboard**: Observe agents in AI Studio.
+"""
+        parsed = tracker.parse_gemini_changelog_md(sample, max_entries=5)
+        self.assertIn("Gemini API", parsed)
+        entries = parsed["Gemini API"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["version"], "2026-12-10")
+        self.assertEqual(entries[0]["date"], "December 10, 2026")
+        self.assertEqual(entries[0]["url"], "https://ai.google.dev/gemini-api/docs/changelog#12-10-2026")
+        self.assertEqual(entries[0]["improvements_count"], 2)
+        self.assertEqual(entries[0]["priority"], "CRITICAL")
+        self.assertIn("Gemini Transcribe 1 (`gemini-transcribe-1`)", entries[0]["headline"])
+
+        # Verify partial changelog failure preserves only the failed source's slice
+        prev = {
+            "docs": {},
+            "changelog": {
+                "Antigravity App": [{"version": "v2.38.0"}],
+                "Gemini API": [{"version": "2026-12-08"}],
+            },
+            "rss_posts": {},
+            "github_repos": {},
+        }
+        curr = {
+            "docs": {},
+            "changelog": {"Antigravity App": [{"version": "v2.39.0"}]},
+            "rss_posts": {},
+            "github_repos": {},
+            "errors": [{"kind": "gemini_changelog", "source": "gemini_api_changelog", "error": "503"}],
+        }
+        merged = tracker.merge_preserving_on_error(prev, curr)
+        self.assertEqual(merged["changelog"]["Antigravity App"][0]["version"], "v2.39.0")
+        self.assertEqual(merged["changelog"]["Gemini API"][0]["version"], "2026-12-08")
+
 
 if __name__ == "__main__":
     unittest.main()

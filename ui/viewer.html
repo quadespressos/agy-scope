@@ -424,7 +424,7 @@
       border-left: 3px solid var(--md-sys-color-primary);
     }
     .why-card[hidden] { display: none; }
-    .why-card.kind-compact { border-left-color: var(--md-sys-color-success); }
+    .why-card.kind-compact, .why-card.kind-durable_ssd_hit { border-left-color: var(--md-sys-color-success); }
     .why-card.kind-cooldown, .why-card.kind-cache_reset { border-left-color: var(--md-sys-color-warning); }
     .why-card.kind-spike { border-left-color: var(--md-sys-color-primary); }
     .why-card-title { font-size: 12px; font-weight: 600; color: var(--md-sys-color-on-surface); }
@@ -2361,6 +2361,7 @@
       if (!el || !m || !m.found || !m.has_planner_data) return;
       const gapThresh = Math.round(m.learned_gap_threshold_s || 40);
       const cliffS = Math.round(m.cache_ttl_cliff_s || 300);
+      const durableTtlS = m.durable_cache_ttl_s != null ? Math.round(Number(m.durable_cache_ttl_s)) : 0;
       const steps = m.steps_since_user_turn || 0;
       const cacheBadge = document.getElementById('cacheBadge');
       const cacheHitEl = document.getElementById('cacheHit');
@@ -2373,10 +2374,31 @@
         const remMin = Math.floor(rem / 60);
         const remSec = String(rem % 60).padStart(2, '0');
         const cliffLbl = cliffS >= 60 && cliffS % 60 === 0 ? `${cliffS / 60}m` : `${cliffS}s`;
+        const durableLbl = durableTtlS >= 3600 && durableTtlS % 3600 === 0 ? `${durableTtlS / 3600}h` : `${Math.round(durableTtlS / 60)}m`;
         const idleMin = Math.floor(elapsed / 60);
         let warmth = `Warm (${elapsed}s/${gapThresh}s · ${remMin}m${remSec}s to ${cliffLbl} cliff)`;
         let warmthState = 'warm';
-        if (elapsed >= Math.max(cliffS, 1140)) {
+        let ttlTotalS = cliffS;
+        let ttlRemS = rem;
+        if (durableTtlS > cliffS) {
+          if (elapsed >= durableTtlS) {
+            warmth = `Expired (${idleMin}m+ idle · past ${durableLbl} SSD TTL)`;
+            warmthState = 'expired';
+            ttlTotalS = durableTtlS;
+            ttlRemS = 0;
+          } else if (elapsed >= cliffS) {
+            const ssdRem = Math.max(0, durableTtlS - elapsed);
+            const ssdH = Math.floor(ssdRem / 3600);
+            const ssdM = Math.floor((ssdRem % 3600) / 60);
+            warmth = `SSD Warm (${idleMin}m idle · ${ssdH}h${String(ssdM).padStart(2, '0')}m left on ${durableLbl} SSD)`;
+            warmthState = 'warm';
+            ttlTotalS = durableTtlS;
+            ttlRemS = ssdRem;
+          } else if (elapsed >= gapThresh) {
+            warmth = `Cooling (${elapsed}s >= ${gapThresh}s · ${remMin}m${remSec}s to RAM cliff)`;
+            warmthState = 'cooling';
+          }
+        } else if (elapsed >= Math.max(cliffS, 1140)) {
           warmth = `Expired (${idleMin}m+ idle · past ${cliffLbl} cache TTL)`;
           warmthState = 'expired';
         } else if (elapsed >= cliffS) {
@@ -2395,12 +2417,14 @@
               ? `Cold (${idleMin}m+ idle)`
               : warmthState === 'cooling'
                 ? `Cooling (${remMin}m${remSec}s left)`
-                : `Warm (${remMin}m${remSec}s left)`;
+                : (durableTtlS > cliffS && elapsed >= cliffS)
+                  ? `SSD Warm (${idleMin}m idle)`
+                  : `Warm (${remMin}m${remSec}s left)`;
           el.textContent = simpleWarmth;
         }
         const ttlFill = document.getElementById('cacheTtlFill');
         if (ttlFill) {
-          const pctRem = cliffS > 0 ? Math.max(0, Math.min(100, (rem / cliffS) * 100)) : 0;
+          const pctRem = ttlTotalS > 0 ? Math.max(0, Math.min(100, (ttlRemS / ttlTotalS) * 100)) : 0;
           ttlFill.style.width = `${pctRem.toFixed(1)}%`;
           ttlFill.className = `ttl-bar-fill ${warmthState}`;
         }
@@ -3211,8 +3235,9 @@
       const renderAlertCard = (a) => {
         const isUrgent = /^(URGENT|CRITICAL|Runaway-loop|Identical tool-call|Prefix invalidation|Interrupted subagent|Model mismatch)/i.test(a) || /(30m idle|interrupted subagent|model mismatch|prefix invalidation)/i.test(a);
         const isHandoff = /(ceiling|compact|urgently|token budget|\/compact|120k|140k|160k|512k)/i.test(a);
-        const isTurnJump = /(spike|miss|loop|ttl|gap|invalidation|rebill|identical|small turn delta)/i.test(a);
         const turnMatch = String(a).match(/#(\d+)/);
+        const isWarmSsdAlert = /^Warm SSD restore/i.test(a);
+        const isTurnJump = !isWarmSsdAlert && /(spike|miss|loop|ttl|gap|invalidation|rebill|identical|small turn delta)/i.test(a);
         const turnAttr = turnMatch ? ` data-turn="${turnMatch[1]}"` : '';
         const actionBtn = isHandoff
           ? `<div class="alert-actions"><button type="button" class="alert-action-btn" data-action="handoff">Prepare Handoff</button><button type="button" class="alert-action-btn" data-action="copy-compact">Copy /compact</button></div>`
