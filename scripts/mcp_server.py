@@ -29,6 +29,7 @@ _MODEL_RATES_REFRESH_COOLDOWN_S = 60.0
 _MODEL_RATES_MAX_FILES = 150
 _last_rates_refresh: float = float("-inf")
 _SUBAGENT_IDS_CACHE: dict[tuple[str, int, int, str], list[str]] = {}
+_SWARM_MEMBERS_CACHE: dict[tuple[str, int, int, str], dict[str, Any]] = {}
 _HANDOFF_CACHE: dict[tuple[str, int, str], dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 _PREFS_LOCK = threading.Lock()
@@ -498,10 +499,20 @@ def _compute_etag(args: dict[str, Any]) -> str:
                 try:
                     mst = members_file.stat()
                     m_sig = f"{mst.st_mtime_ns}:{mst.st_size}"
-                    _, members = tm.extract_swarm_members_from_transcript(
-                        transcript_path=path,
-                        conversation_id=args.get("conversation_id") or conv_id,
-                    )
+                    mem_cache_key = (str(path), st.st_mtime_ns, st.st_size, m_sig)
+                    with _CACHE_LOCK:
+                        cached_members = _SWARM_MEMBERS_CACHE.get(mem_cache_key)
+                    if cached_members is None:
+                        _, members = tm.extract_swarm_members_from_transcript(
+                            transcript_path=path,
+                            conversation_id=args.get("conversation_id") or conv_id,
+                        )
+                        with _CACHE_LOCK:
+                            _SWARM_MEMBERS_CACHE[mem_cache_key] = members
+                            if len(_SWARM_MEMBERS_CACHE) > 64:
+                                _SWARM_MEMBERS_CACHE.pop(next(iter(_SWARM_MEMBERS_CACHE)))
+                    else:
+                        members = cached_members
                 except OSError:
                     m_sig = "merr"
         sub_cache_key = (str(path), st.st_mtime_ns, st.st_size, m_sig)

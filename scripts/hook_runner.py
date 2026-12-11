@@ -537,12 +537,28 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
     if tool_bloat.get("is_tool_bloated") and not is_sub:
         srv_names = tool_bloat.get("servers") or []
         eager_tools = tool_bloat.get("eager_tools") or []
+        deferred_tools = tool_bloat.get("deferred_tools") or []
         lazy_count = int(tool_bloat.get("lazy_server_count") or max(0, len(srv_names) - len(tool_bloat.get("eager_servers") or [])))
         idle_srvs = sb.find_idle_mcp_servers(srv_names, tm.candidate_antigravity_homes)
+        idle_srv_set = set(idle_srvs)
+        idle_eager = [t for t in eager_tools if t.split(".", 1)[0] in idle_srv_set]
         if eager_tools:
-            eager_preview = f" Eager tools (full schema every turn): {', '.join(eager_tools[:6])}{'...' if len(eager_tools) > 6 else ''} — reserve `\"eager\": true` for tools called nearly every turn."
+            if idle_eager:
+                idle_eager_str = f"{', '.join(idle_eager[:4])}{'...' if len(idle_eager) > 4 else ''}"
+                advice = (
+                    f'move rarely-used/idle tools ({idle_eager_str}) off `"eager": true` '
+                    '(or set `"defer_loading": true`) and reserve eager loading for tools called nearly every turn.'
+                )
+            else:
+                advice = (
+                    'move rarely-used tools off `"eager": true` (or set `"defer_loading": true`); '
+                    'reserve eager loading for tools called nearly every turn.'
+                )
+            eager_preview = f" Eager tools (full schema every turn): {', '.join(eager_tools[:6])}{'...' if len(eager_tools) > 6 else ''} — {advice}"
         else:
-            eager_preview = f" All {lazy_count} server(s) are lazy-loaded by default (name-list overhead only)."
+            eager_preview = f" All {lazy_count} server(s) are lazy-loaded/deferred by default (name-list overhead only)."
+        if deferred_tools:
+            eager_preview += f" Deferred tools (`defer_loading: true`): {len(deferred_tools)}."
         if idle_srvs:
             idle_preview = f" Idle (0 recent calls): {', '.join(idle_srvs[:8])}{'...' if len(idle_srvs) > 8 else ''}."
         else:

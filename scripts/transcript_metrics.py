@@ -391,6 +391,81 @@ def _extract_conversation_title(path: Path, max_lines: int = 30, max_chars: int 
 _VALID_CONV_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 _PB_TITLE_RE = re.compile(r'\btitle:\s*"((?:[^"\\]|\\.)*)"')
 _PB_VIEW_TIME_RE = re.compile(r"\blast_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?\s*\}")
+_PB_FORK_RE = re.compile(r'\b(?:forked_from|parent_conversation_id):\s*"((?:[^"\\]|\\.)*)"')
+_FORK_LINEAGE_KEYS = (
+    "forked_from",
+    "forkedFrom",
+    "parent_conversation_id",
+    "parentConversationId",
+    "fork_parent_id",
+    "forkParentId",
+    "source_conversation_id",
+    "sourceConversationId",
+)
+
+
+def _extract_fork_val(mapping: dict[str, Any], self_conv_id: str = "") -> str:
+    """Extract a parent conversation ID from known fork-lineage keys in a mapping."""
+    for key in _FORK_LINEAGE_KEYS:
+        val = mapping.get(key)
+        if isinstance(val, dict):
+            val = val.get("conversation_id") or val.get("conversationId") or val.get("id")
+        if isinstance(val, str):
+            s = val.strip()
+            if s and s != self_conv_id:
+                return s
+    return ""
+
+
+def _extract_forked_from(
+    path: Path,
+    root: Path | None = None,
+    conversation_id: str = "",
+    max_lines: int = 30,
+) -> str:
+    """Detect parent conversation ID if the transcript header/metadata or annotation records a fork."""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= max_lines:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    node = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(node, dict):
+                    continue
+                found = _extract_fork_val(node, conversation_id)
+                if found:
+                    return found
+                meta = node.get("metadata")
+                if isinstance(meta, dict):
+                    found = _extract_fork_val(meta, conversation_id)
+                    if found:
+                        return found
+    except OSError:
+        pass
+    if root is not None and conversation_id and _VALID_CONV_ID_RE.match(conversation_id):
+        ann_dir = root / "annotations"
+        ann_path = ann_dir / f"{conversation_id}.pbtxt"
+        if not ann_dir.is_symlink() and not ann_path.is_symlink() and ann_path.is_file():
+            try:
+                resolved_root = root.expanduser().resolve()
+                resolved_ann_dir = ann_dir.resolve()
+                resolved_ann = ann_path.resolve()
+                if resolved_ann_dir.is_relative_to(resolved_root) and resolved_ann.is_relative_to(resolved_ann_dir):
+                    raw = resolved_ann.read_text(encoding="utf-8", errors="replace")
+                    m = _PB_FORK_RE.search(raw)
+                    if m and m.group(1):
+                        s = m.group(1).replace('\\"', '"').strip()
+                        if s and s != conversation_id:
+                            return s
+            except OSError:
+                pass
+    return ""
 
 
 def _read_annotation_pbtxt(root: Path, conversation_id: str) -> tuple[str, float]:
@@ -1692,6 +1767,7 @@ def _classify_agentic_patterns(
     t_level: Any,
     thrashing_detected: Any,
     total_context: Any,
+    gap_threshold: float | None = None,
 ) -> _AgenticPatterns:
     """Agentic pattern classification and guardrails: anomalies, orchestration pattern, tiering advisory."""
     anomalies: list[str] = []
@@ -1738,18 +1814,46 @@ def _classify_agentic_patterns(
     swarm_pingpong = False
     if not compaction_pending_turn and in_cycle and len(walk.recent_turns) >= 4:
         tail_turns = walk.recent_turns[-6:]
-        climb_steps = 0
-        for idx in range(1, len(tail_turns)):
-            if _safe_int(tail_turns[idx].get("input_tokens")) > _safe_int(tail_turns[idx - 1].get("input_tokens")):
-                climb_steps += 1
-        net_climb = _safe_int(tail_turns[-1].get("input_tokens")) - _safe_int(tail_turns[0].get("input_tokens"))
-        if climb_steps >= 3 and net_climb >= 1000:
-            swarm_pingpong = True
-            anomalies.append("swarm_pingpong")
-            alerts.append(
-                f"Swarm/loop ping-pong: uncached input tokens climbing across repeated cycles "
-                f"(+{net_climb:,} tokens). Pause and synthesize or start a clean handoff."
-            )
+        gap_thresh_s = float(gap_threshold) if gap_threshold is not None else float(DEFAULT_CACHE_TTL_CLIFF_S)
+        ttl_cliff_s = max(float(DEFAULT_CACHE_TTL_CLIFF_S), gap_thresh_s)
+
+        def _is_idle_break_turn(turn: dict[str, Any]) -> bool:
+            gap_s = turn.get("gap_seconds")
+            if gap_s is None:
+                return False
+            try:
+                gap_val = float(gap_s)
+            except (TypeError, ValueError):
+                return False
+            if gap_val >= ttl_cliff_s:
+                return True
+            if gap_val >= gap_thresh_s and _safe_int(turn.get("cache_read_tokens")) == 0:
+                return True
+            return False
+
+        cma = getattr(walk, "cache_miss_attribution", None)
+        latest_is_ttl_expiry = isinstance(cma, dict) and cma.get("cause") == "ttl_expiry"
+        last_break_idx = -1
+        for i, t in enumerate(tail_turns):
+            if isinstance(t, dict) and _is_idle_break_turn(t):
+                last_break_idx = i
+        if latest_is_ttl_expiry:
+            last_break_idx = len(tail_turns) - 1
+        active_tail = tail_turns[last_break_idx:] if last_break_idx >= 0 else tail_turns
+
+        if len(active_tail) >= 4:
+            climb_steps = 0
+            for idx in range(1, len(active_tail)):
+                if _safe_int(active_tail[idx].get("input_tokens")) > _safe_int(active_tail[idx - 1].get("input_tokens")):
+                    climb_steps += 1
+            net_climb = _safe_int(active_tail[-1].get("input_tokens")) - _safe_int(active_tail[0].get("input_tokens"))
+            if climb_steps >= 3 and net_climb >= 1000:
+                swarm_pingpong = True
+                anomalies.append("swarm_pingpong")
+                alerts.append(
+                    f"Swarm/loop ping-pong: uncached input tokens climbing across repeated cycles "
+                    f"(+{net_climb:,} tokens). Pause and synthesize or start a clean handoff."
+                )
 
     if _safe_int(subagent_rollup.get("swarm_member_count")) > 0 or bool(subagent_rollup.get("swarm_title")) or scan.saw_swarm_tool:
         orchestration_pattern = "swarm"
@@ -2593,7 +2697,11 @@ def analyze_transcript(
     truncated_scan = _scan.truncated_scan
     ui_models_rev = _scan.ui_models_rev
     if not planner_nodes:
-        return {"found": True, "path": str(path), "has_planner_data": False}
+        early_res: dict[str, Any] = {"found": True, "path": str(path), "has_planner_data": False}
+        early_fork = _extract_forked_from(path, conversation_id=conversation_id)
+        if early_fork:
+            early_res["forked_from"] = early_fork
+        return early_res
 
     latest = planner_nodes[0]
     compaction_pending_turn = bool(compaction_seen and not post_compaction_planner_nodes)
@@ -2839,8 +2947,11 @@ def analyze_transcript(
 
     combined_session_cost = round(session_cost + float(subagent_rollup["subagent_cost_usd"]), 6)
     ann_title = ""
+    ann_root: Path | None = None
     if resolved_conv_id and len(path.parents) >= 4:
         ann_title, _ = _read_annotation_pbtxt(path.parents[3], resolved_conv_id)
+        ann_root = path.parents[4] if len(path.parents) >= 5 and path.parents[3].name == "brain" else path.parents[3]
+    forked_from = _extract_forked_from(path, root=ann_root, conversation_id=resolved_conv_id)
 
     _rot = _assess_context_rot(
         alerts,
@@ -2900,6 +3011,7 @@ def analyze_transcript(
         t_level=t_level,
         thrashing_detected=thrashing_detected,
         total_context=total_context,
+        gap_threshold=gap_threshold,
     )
     anomalies = _r.anomalies
     concurrent_subagents = _r.concurrent_subagents
@@ -3043,6 +3155,8 @@ def analyze_transcript(
         "why_changed": why_changed,
         "recent_turns": list(reversed(recent_turns[-40:])),
     }
+    if forked_from:
+        result["forked_from"] = forked_from
     claude_subagents = [
         str(s.get("name") or s.get("role") or s.get("conversation_id", "")[:8])
         for s in (subagent_rollup.get("subagents") or [])

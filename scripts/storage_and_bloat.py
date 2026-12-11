@@ -167,6 +167,7 @@ def audit_tool_bloat(
     servers: set[str] = set()
     eager_servers: set[str] = set()
     eager_tools: set[str] = set()
+    deferred_tools: set[str] = set()
     total_chars = 0
     files: list[dict[str, Any]] = []
     for p in candidates:
@@ -188,15 +189,31 @@ def audit_tool_bloat(
                     sname_str = str(sname)
                     servers.add(sname_str)
                     if isinstance(sdef, dict):
-                        if sdef.get("eager") is True:
+                        srv_eager = sdef.get("eager") is True or sdef.get("defer_loading") is False
+                        srv_deferred = sdef.get("defer_loading") is True
+                        if srv_eager and not srv_deferred:
                             eager_servers.add(sname_str)
                             eager_tools.add(f"{sname_str}.*")
                         tools_cfg = sdef.get("tools")
+                        tool_items: list[tuple[str, dict[str, Any]]] = []
                         if isinstance(tools_cfg, dict):
-                            for tname, tdef in tools_cfg.items():
-                                if isinstance(tdef, dict) and tdef.get("eager") is True:
-                                    eager_servers.add(sname_str)
-                                    eager_tools.add(f"{sname_str}.{tname}")
+                            tool_items = [
+                                (str(tname), tdef)
+                                for tname, tdef in tools_cfg.items()
+                                if isinstance(tdef, dict)
+                            ]
+                        elif isinstance(tools_cfg, list):
+                            tool_items = [
+                                (str(item.get("name")), item)
+                                for item in tools_cfg
+                                if isinstance(item, dict) and item.get("name")
+                            ]
+                        for tname, tdef in tool_items:
+                            if tdef.get("defer_loading") is True or tdef.get("eager") is False:
+                                deferred_tools.add(f"{sname_str}.{tname}")
+                            elif tdef.get("eager") is True or tdef.get("defer_loading") is False:
+                                eager_servers.add(sname_str)
+                                eager_tools.add(f"{sname_str}.{tname}")
             files.append({"path": str(p), "chars": len(raw)})
         except Exception:
             continue
@@ -208,6 +225,8 @@ def audit_tool_bloat(
         "eager_servers": sorted(eager_servers),
         "eager_tools": sorted(eager_tools),
         "eager_tool_count": len(eager_tools),
+        "deferred_tools": sorted(deferred_tools),
+        "deferred_tool_count": len(deferred_tools),
         "lazy_servers": lazy_servers,
         "lazy_server_count": len(lazy_servers),
         "total_chars": total_chars,

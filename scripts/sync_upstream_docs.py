@@ -79,6 +79,12 @@ GEMINI_CHANGELOG_SOURCE: dict[str, str] = {
     "web_url": "https://ai.google.dev/gemini-api/docs/changelog",
 }
 
+RELEASES_JSON_SOURCE: dict[str, str] = {
+    "id": "antigravity_releases_json",
+    "name": "Google Antigravity Releases API",
+    "url": "https://antigravity.google/api/releases.json",
+}
+
 RSS_SOURCES: list[dict[str, Any]] = [
     {
         "id": "antigravity_blog",
@@ -697,6 +703,121 @@ def parse_gemini_changelog_md(content: str, max_entries: int = 12) -> dict[str, 
     return {"Gemini API": releases} if releases else {}
 
 
+def _coerce_highlight_lines(raw: Any) -> list[str]:
+    """Extract clean single-line highlight strings from a list or scalar field."""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item.strip():
+            out.append(item.strip())
+        elif isinstance(item, dict):
+            text = item.get("title") or item.get("summary") or item.get("description") or item.get("text") or ""
+            if isinstance(text, str) and text.strip():
+                out.append(text.strip())
+    return out
+
+
+def parse_releases_json(content: str, max_entries: int = 20) -> list[dict[str, Any]]:
+    """Parse antigravity.google/api/releases.json into normalized release dicts."""
+    payload = json.loads(content)
+    raw_entries: list[tuple[str, dict[str, Any]]] = []
+
+    if isinstance(payload, list):
+        for item in payload:
+            if isinstance(item, dict):
+                raw_entries.append(("Antigravity App", item))
+    elif isinstance(payload, dict):
+        list_key_found = False
+        for key in ("releases", "items", "data", "versions"):
+            if isinstance(payload.get(key), list):
+                list_key_found = True
+                for item in payload[key]:
+                    if isinstance(item, dict):
+                        raw_entries.append(("Antigravity App", item))
+                break
+        if not list_key_found:
+            for prod_key, items in payload.items():
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            raw_entries.append((str(prod_key), item))
+    else:
+        raise ValueError("releases.json payload must be a JSON array or object")
+
+    releases: list[dict[str, Any]] = []
+    for default_product, item in raw_entries:
+        if len(releases) >= max_entries:
+            break
+        version = str(
+            item.get("version") or item.get("tag") or item.get("name") or item.get("id") or ""
+        ).strip()
+        if not version:
+            continue
+        product = str(
+            item.get("product") or item.get("channel") or item.get("surface") or default_product
+        ).strip() or "Antigravity App"
+        date = str(
+            item.get("date")
+            or item.get("publishedAt")
+            or item.get("published_at")
+            or item.get("releaseDate")
+            or item.get("release_date")
+            or ""
+        ).strip()
+        headline = str(item.get("headline") or item.get("title") or "").strip()
+        summary = str(item.get("summary") or item.get("description") or item.get("notes") or "").strip()
+        raw_url = str(
+            item.get("url") or item.get("releaseUrl") or item.get("release_url") or item.get("link") or ""
+        ).strip()
+        if raw_url.startswith("/"):
+            raw_url = f"https://antigravity.google{raw_url}"
+        url = raw_url or RELEASES_JSON_SOURCE["url"]
+
+        improvements_raw = item.get("improvements")
+        fixes_raw = item.get("fixes")
+        improvements_count = (
+            improvements_raw
+            if isinstance(improvements_raw, int)
+            else len(improvements_raw)
+            if isinstance(improvements_raw, list)
+            else int(item.get("improvements_count") or 0)
+        )
+        fixes_count = (
+            fixes_raw
+            if isinstance(fixes_raw, int)
+            else len(fixes_raw)
+            if isinstance(fixes_raw, list)
+            else int(item.get("fixes_count") or 0)
+        )
+
+        highlights = _coerce_highlight_lines(item.get("highlights") or item.get("changes"))
+        if not highlights:
+            highlights = (
+                _coerce_highlight_lines(improvements_raw) + _coerce_highlight_lines(fixes_raw)
+            )
+        highlights = highlights[:10]
+
+        text_blob = " ".join([headline, summary] + highlights)
+        impact = classify_impact(f"{product} {version} {headline}", text_blob, url)
+        releases.append({
+            "version": version,
+            "product": product,
+            "date": date,
+            "url": url,
+            "headline": headline,
+            "summary": summary,
+            "improvements_count": improvements_count,
+            "fixes_count": fixes_count,
+            "highlights": highlights,
+            "priority": impact["priority"],
+            "categories": impact["categories"],
+            "targets": impact["targets"],
+            "sha256": hashlib.sha256(text_blob.encode("utf-8")).hexdigest()[:12],
+        })
+    return releases
+
+
 def _strip_html(text: str) -> str:
     cleaned = re.sub(r"<[^>]+>", " ", text or "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -846,6 +967,7 @@ def collect_live_state() -> dict[str, Any]:
         "last_synced_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "docs": {},
         "changelog": {},
+        "app_releases": [],
         "rss_posts": {},
         "github_repos": {},
         "errors": [],
@@ -866,6 +988,11 @@ def collect_live_state() -> dict[str, Any]:
             "gemini_changelog",
             GEMINI_CHANGELOG_SOURCE["id"],
             GEMINI_CHANGELOG_SOURCE,
+        )
+        futures[pool.submit(fetch_url, RELEASES_JSON_SOURCE["url"])] = (
+            "releases_json",
+            RELEASES_JSON_SOURCE["id"],
+            RELEASES_JSON_SOURCE,
         )
 
         for feed in RSS_SOURCES:
@@ -888,6 +1015,8 @@ def collect_live_state() -> dict[str, Any]:
                     state["changelog"].update(parse_changelog_md(res))
                 elif kind == "gemini_changelog":
                     state["changelog"].update(parse_gemini_changelog_md(res))
+                elif kind == "releases_json":
+                    state["app_releases"] = parse_releases_json(res)
                 elif kind == "rss":
                     state["rss_posts"][key] = parse_rss_or_atom(
                         res,
@@ -934,6 +1063,9 @@ def merge_preserving_on_error(prev: dict[str, Any], curr: dict[str, Any]) -> dic
         elif kind == "gemini_changelog":
             if "Gemini API" not in merged["changelog"] and "Gemini API" in prev.get("changelog", {}):
                 merged["changelog"]["Gemini API"] = prev["changelog"]["Gemini API"]
+        elif kind == "releases_json":
+            if not merged.get("app_releases") and prev.get("app_releases"):
+                merged["app_releases"] = prev["app_releases"]
         elif kind == "rss" and src not in merged["rss_posts"] and src in prev.get("rss_posts", {}):
             merged["rss_posts"][src] = prev["rss_posts"][src]
         elif kind == "github" and src not in merged["github_repos"] and src in prev.get("github_repos", {}):
@@ -951,6 +1083,7 @@ def compute_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str,
         "docs_added": [],
         "docs_removed": [],
         "changelog_new": [],
+        "app_releases_new": [],
         "rss_new": [],
         "github_updates": [],
         "action_items": [],
@@ -974,6 +1107,15 @@ def compute_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str,
         for rel in releases:
             if rel["version"] not in prev_versions:
                 diff["changelog_new"].append({"product": product, **rel})
+
+    prev_app_rels = {
+        (r.get("product", "Antigravity App"), r.get("version", ""))
+        for r in (prev or {}).get("app_releases", [])
+    }
+    for rel in curr.get("app_releases", []):
+        key = (rel.get("product", "Antigravity App"), rel.get("version", ""))
+        if key not in prev_app_rels:
+            diff["app_releases_new"].append(rel)
 
     prev_rss = (prev or {}).get("rss_posts", {})
     for feed_id, posts in curr.get("rss_posts", {}).items():
@@ -1031,6 +1173,18 @@ def compute_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str,
                     "categories": rel["categories"],
                 }
             )
+    for rel in diff["app_releases_new"]:
+        if rel["priority"] in ("CRITICAL", "HIGH"):
+            add_action(
+                {
+                    "priority": rel["priority"],
+                    "kind": "releases_json",
+                    "title": f"{rel['product']} {rel['version']}: {rel['headline'] or rel['date']}",
+                    "url": rel["url"],
+                    "targets": rel["targets"],
+                    "categories": rel["categories"],
+                }
+            )
     for post in diff["rss_new"]:
         if post["priority"] in ("CRITICAL", "HIGH"):
             add_action(
@@ -1076,6 +1230,7 @@ def compute_diff(prev: dict[str, Any] | None, curr: dict[str, Any]) -> dict[str,
         diff["docs_added"]
         or diff["docs_removed"]
         or diff["changelog_new"]
+        or diff["app_releases_new"]
         or diff["rss_new"]
         or diff["github_updates"]
     )
@@ -1110,6 +1265,7 @@ def render_catalog_md(state: dict[str, Any]) -> str:
         f"- **Antigravity docs indexed**: {total_agy_docs} (`https://antigravity.google/llms.txt`)",
         f"- **Gemini API / AI Studio docs indexed**: {total_gem_docs} (`https://ai.google.dev/gemini-api/docs/llms.txt`)",
         f"- **Antigravity changelog releases tracked**: {total_releases} across {len(state.get('changelog', {}))} product surfaces",
+        f"- **Antigravity App releases API (`releases.json`)**: {len(state.get('app_releases', []))} releases tracked",
         f"- **GitHub repositories tracked**: {len(state.get('github_repos', {}))}",
         f"- **Engineering blog RSS feeds tracked**: {len(RSS_SOURCES)} ({total_posts} relevant posts indexed)",
         "",
@@ -1261,6 +1417,17 @@ def render_update_entry_md(diff: dict[str, Any]) -> str:
             )
             for hl in rel.get("highlights", [])[:4]:
                 lines.append(f"  - {md_text(hl, 300)}")
+        lines.append("")
+
+    app_releases_new = diff.get("app_releases_new", [])
+    if app_releases_new:
+        lines.append("### New Antigravity Releases API Entries (`releases.json`)")
+        lines.append("")
+        for rel in app_releases_new[:12]:
+            lines.append(
+                f"- **{md_text(rel.get('product', 'Antigravity App'))} {md_link(rel['version'], rel['url'])}** "
+                f"({md_text(rel.get('date')) or 'n/a'}) — {md_text(rel.get('headline') or rel.get('summary') or '', 120)}"
+            )
         lines.append("")
 
     if diff["github_updates"]:

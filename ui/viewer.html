@@ -2373,7 +2373,9 @@
         const rem = Math.max(0, cliffS - elapsed);
         const remMin = Math.floor(rem / 60);
         const remSec = String(rem % 60).padStart(2, '0');
-        const cliffLbl = cliffS >= 60 && cliffS % 60 === 0 ? `${cliffS / 60}m` : `${cliffS}s`;
+        const cliffLbl = cliffS >= 3600
+          ? (cliffS % 3600 === 0 ? `${cliffS / 3600}h` : `${Math.floor(cliffS / 3600)}h${Math.floor((cliffS % 3600) / 60)}m`)
+          : (cliffS >= 60 && cliffS % 60 === 0 ? `${cliffS / 60}m` : `${cliffS}s`);
         const durableLbl = durableTtlS >= 3600 && durableTtlS % 3600 === 0 ? `${durableTtlS / 3600}h` : `${Math.round(durableTtlS / 60)}m`;
         const idleMin = Math.floor(elapsed / 60);
         let warmth = `Warm (${elapsed}s/${gapThresh}s · ${remMin}m${remSec}s to ${cliffLbl} cliff)`;
@@ -2398,7 +2400,7 @@
             warmth = `Cooling (${elapsed}s >= ${gapThresh}s · ${remMin}m${remSec}s to RAM cliff)`;
             warmthState = 'cooling';
           }
-        } else if (elapsed >= Math.max(cliffS, 1140)) {
+        } else if (elapsed >= (cliffS >= 1140 ? cliffS + 840 : 1140)) {
           warmth = `Expired (${idleMin}m+ idle · past ${cliffLbl} cache TTL)`;
           warmthState = 'expired';
         } else if (elapsed >= cliffS) {

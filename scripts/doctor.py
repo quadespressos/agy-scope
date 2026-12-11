@@ -185,6 +185,186 @@ def _check_python_launcher() -> tuple[str, str]:
     return "fail", "python3 not found on PATH; hooks, MCP server and sidecar launch `python3`."
 
 
+def _check_plugin_110_bundle(plugin_root: Path | None = None) -> tuple[str, str]:
+    """Validate Agent Plugins 1.1.0 manifest/hooks/MCP config schema and entrypoints."""
+    root = plugin_root or PLUGIN_ROOT
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    # 1. plugin.json
+    plugin_name: str | None = None
+    plugin_path = root / "plugin.json"
+    if not plugin_path.is_file():
+        errors.append("missing plugin.json")
+    else:
+        try:
+            pdata = json.loads(plugin_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"invalid plugin.json ({exc})")
+            pdata = None
+        if isinstance(pdata, dict):
+            for req_field in ("name", "version", "description"):
+                val = pdata.get(req_field)
+                if not isinstance(val, str) or not val.strip():
+                    errors.append(f"plugin.json missing non-empty '{req_field}'")
+            if isinstance(pdata.get("name"), str) and pdata["name"].strip():
+                plugin_name = pdata["name"].strip()
+            logo = pdata.get("logo")
+            if isinstance(logo, str) and logo.strip() and not (root / logo.strip()).is_file():
+                warnings.append(f"plugin.json logo not found: {logo.strip()}")
+            prompts = pdata.get("suggestedPrompts")
+            if prompts is not None and (
+                not isinstance(prompts, list) or not all(isinstance(p, str) and p.strip() for p in prompts)
+            ):
+                warnings.append("plugin.json suggestedPrompts must be a list of non-empty strings")
+        elif pdata is not None:
+            errors.append("plugin.json must be a JSON object")
+
+    # 2. hooks.json
+    hooks_path = root / "hooks.json"
+    if not hooks_path.is_file():
+        errors.append("missing hooks.json")
+    else:
+        try:
+            hdata = json.loads(hooks_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"invalid hooks.json ({exc})")
+            hdata = None
+        if isinstance(hdata, dict) and hdata:
+            if plugin_name and plugin_name not in hdata:
+                warnings.append(f"hooks.json namespace does not include {plugin_name!r}")
+            for ns, events in hdata.items():
+                if not isinstance(events, dict) or not events:
+                    errors.append(f"hooks.json[{ns!r}] must be a non-empty object")
+                    continue
+                for ev, entries in events.items():
+                    if not isinstance(entries, list) or not entries:
+                        errors.append(f"hooks.json[{ns!r}][{ev!r}] must be a non-empty list")
+                        continue
+                    for entry in entries:
+                        sub = entry.get("hooks") if isinstance(entry, dict) and "hooks" in entry else [entry]
+                        if not isinstance(sub, list) or not sub:
+                            errors.append(f"hooks.json[{ns!r}][{ev!r}] has empty hooks list")
+                            continue
+                        for h in sub:
+                            cmd = h.get("command") if isinstance(h, dict) else None
+                            if not isinstance(cmd, str) or not cmd.strip():
+                                errors.append(f"hooks.json[{ns!r}][{ev!r}] entry missing command")
+        elif hdata is not None:
+            errors.append("hooks.json must be a non-empty JSON object")
+
+    # 3. mcp_config.json
+    mcp_path = root / "mcp_config.json"
+    mcp_count = 0
+    if not mcp_path.is_file():
+        errors.append("missing mcp_config.json")
+    else:
+        try:
+            mdata = json.loads(mcp_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"invalid mcp_config.json ({exc})")
+            mdata = None
+        if isinstance(mdata, dict):
+            servers = mdata.get("mcpServers")
+            if not isinstance(servers, dict) or not servers:
+                errors.append("mcp_config.json must define a non-empty 'mcpServers' object")
+            else:
+                for srv_name, srv in servers.items():
+                    mcp_count += 1
+                    if not isinstance(srv, dict):
+                        errors.append(f"mcpServers[{srv_name!r}] must be an object")
+                        continue
+                    cmd = srv.get("command")
+                    url = srv.get("url") or srv.get("serverUrl")
+                    has_cmd = isinstance(cmd, str) and bool(cmd.strip())
+                    has_url = isinstance(url, str) and bool(url.strip())
+                    if not has_cmd and not has_url:
+                        errors.append(f"mcpServers[{srv_name!r}] must specify 'command' or 'url'")
+                    args = srv.get("args")
+                    if args is not None:
+                        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+                            errors.append(f"mcpServers[{srv_name!r}].args must be a list of strings")
+                        else:
+                            for arg in args:
+                                if arg.startswith("${PLUGIN_ROOT}/"):
+                                    rel = arg[len("${PLUGIN_ROOT}/"):].lstrip("/")
+                                    if not (root / rel).is_file():
+                                        errors.append(
+                                            f"mcpServers[{srv_name!r}] entrypoint missing: {rel}"
+                                        )
+                    env = srv.get("env")
+                    if env is not None and (
+                        not isinstance(env, dict)
+                        or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items())
+                    ):
+                        errors.append(f"mcpServers[{srv_name!r}].env must be a string map")
+        elif mdata is not None:
+            errors.append("mcp_config.json must be a JSON object")
+
+    if errors:
+        return "fail", "Agent Plugins 1.1.0 validation failed: " + "; ".join(errors)
+    if warnings:
+        return "warn", "Agent Plugins 1.1.0 valid with warnings: " + "; ".join(warnings)
+    return "ok", f"Agent Plugins 1.1.0 bundle valid (plugin={plugin_name}, mcpServers={mcp_count})"
+
+
+def _check_gemini_api_and_credits(home: Path | None = None) -> tuple[str, str]:
+    """Surface personal Gemini API key / CLI credits configuration without printing secrets or failing."""
+    home_dir = home or Path.home()
+    signals: list[str] = []
+    warnings: list[str] = []
+
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    google_key = os.environ.get("GOOGLE_API_KEY")
+    if gemini_key is not None:
+        if gemini_key.strip():
+            signals.append(f"GEMINI_API_KEY set ({len(gemini_key.strip())} chars)")
+        else:
+            warnings.append("GEMINI_API_KEY is set but empty")
+    if google_key is not None:
+        if google_key.strip():
+            signals.append(f"GOOGLE_API_KEY set ({len(google_key.strip())} chars)")
+        else:
+            warnings.append("GOOGLE_API_KEY is set but empty")
+    if gemini_key and gemini_key.strip() and google_key and google_key.strip():
+        warnings.append("both GEMINI_API_KEY and GOOGLE_API_KEY are set (SDK precedence applies)")
+
+    vertex_flag = os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").strip().lower()
+    gcp_project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+    if vertex_flag in ("1", "true", "yes"):
+        proj_note = f" (project={gcp_project})" if gcp_project else ""
+        signals.append(f"Vertex AI mode enabled{proj_note}")
+
+    gemini_dir = home_dir / ".gemini"
+    settings_path = gemini_dir / "settings.json"
+    if settings_path.is_file():
+        try:
+            sdata = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(sdata, dict):
+                auth_type = (
+                    (sdata.get("security") or {}).get("auth", {}).get("selectedType")
+                    if isinstance(sdata.get("security"), dict)
+                    and isinstance((sdata.get("security") or {}).get("auth"), dict)
+                    else None
+                ) or sdata.get("selectedAuthType")
+                if isinstance(auth_type, str) and auth_type.strip():
+                    signals.append(f"CLI auth={auth_type.strip()}")
+                else:
+                    signals.append("~/.gemini/settings.json present")
+        except (OSError, json.JSONDecodeError):
+            warnings.append(f"could not parse {settings_path}")
+
+    if (gemini_dir / "oauth_creds.json").is_file():
+        signals.append("CLI OAuth creds present")
+
+    if warnings:
+        prefix = "; ".join(signals) + " | " if signals else ""
+        return "warn", prefix + "; ".join(warnings)
+    if signals:
+        return "ok", "Gemini API / CLI credits config: " + "; ".join(signals)
+    return "ok", "No personal GEMINI_API_KEY/GOOGLE_API_KEY env var set (using default Antigravity/OAuth session)"
+
+
 def run_doctor(workspace: str | None = None) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
 
@@ -306,6 +486,14 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
     # Hooks health lint
     h_status, h_detail = _check_hooks_health()
     checks.append({"name": "hooks_health", "status": h_status, "detail": h_detail})
+
+    # Agent Plugins 1.1.0 manifest/hooks/MCP config validity
+    p110_status, p110_detail = _check_plugin_110_bundle()
+    checks.append({"name": "plugin_110_manifest", "status": p110_status, "detail": p110_detail})
+
+    # Personal Gemini API key / CLI credits configuration (never fails report["ok"])
+    g_status, g_detail = _check_gemini_api_and_credits()
+    checks.append({"name": "gemini_api_credits", "status": g_status, "detail": g_detail})
 
     # Optional Node check for titlebar companion
     n_status, n_detail = _check_node_version()
