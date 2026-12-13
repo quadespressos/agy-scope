@@ -32,9 +32,17 @@ const CACHE_TTL_CLIFF_SECONDS = 300;
 const VALID_CONV_ID_RE = /^[a-zA-Z0-9_-]+$/;
 
 const PRICING_TIERS = [
+  { needles: ['3.5-flash-lite', '3.5_flash_lite'], inputPer1M: 0.3, cachedPer1M: 0.03, outputPer1M: 2.5 },
   { needles: ['flash-lite', 'flash_lite'], inputPer1M: 0.1, cachedPer1M: 0.025, outputPer1M: 0.4 },
-  { needles: ['3.8-flash', 'gemini-3.8-flash'], inputPer1M: 0.75, cachedPer1M: 0.075, outputPer1M: 3.75 },
+  { needles: ['3.8-flash', 'gemini-3.8-flash', '3.6-flash', 'gemini-3.6-flash'], inputPer1M: 0.75, cachedPer1M: 0.075, outputPer1M: 3.75 },
+  { needles: ['omni-1.2-flash', 'gemini-omni-1.2-flash', 'omni-flash'], inputPer1M: 1.5, cachedPer1M: 0.15, outputPer1M: 9.0 },
   { needles: ['flash'], inputPer1M: 0.3, cachedPer1M: 0.075, outputPer1M: 2.5 },
+  { needles: ['4-live-translate', 'gemini-4-live-translate'], inputPer1M: 3.5, cachedPer1M: 0.35, outputPer1M: 21.0 },
+  { needles: ['4-live', 'gemini-4-live'], inputPer1M: 0.75, cachedPer1M: 0.075, outputPer1M: 4.5 },
+  { needles: ['transcribe-live-1', 'gemini-transcribe-live-1'], inputPer1M: 2.5, cachedPer1M: 0.25, outputPer1M: 15.0 },
+  { needles: ['transcribe-1', 'gemini-transcribe-1'], inputPer1M: 1.25, cachedPer1M: 0.125, outputPer1M: 7.5 },
+  { needles: ['nano-banana-3', 'gemini-nano-banana-3'], inputPer1M: 1.5, cachedPer1M: 0.15, outputPer1M: 7.5 },
+  { needles: ['genie-4'], inputPer1M: 1.5, cachedPer1M: 0.15, outputPer1M: 9.0 },
   { needles: ['carbon', 'argon'], inputPer1M: 4.0, cachedPer1M: 0.2, outputPer1M: 20.0 },
   { needles: ['neon'], inputPer1M: 3.0, cachedPer1M: 0.15, outputPer1M: 15.0 },
   { needles: ['hydrogen'], inputPer1M: 1.5, cachedPer1M: 0.075, outputPer1M: 7.5 },
@@ -44,7 +52,8 @@ const PRICING_TIERS = [
     cachedPer1M: 0.3125,
     outputPer1M: 10.0,
   },
-  { needles: ['opus'], inputPer1M: 15.0, cachedPer1M: 1.5, outputPer1M: 75.0 },
+  { needles: ['opus'], inputPer1M: 5.0, cachedPer1M: 0.5, outputPer1M: 25.0 },
+  { needles: ['haiku'], inputPer1M: 1.0, cachedPer1M: 0.1, outputPer1M: 5.0 },
   { needles: ['sonnet', 'claude'], inputPer1M: 3.0, cachedPer1M: 0.3, outputPer1M: 15.0 },
   { needles: ['gpt', 'o1', 'o3', 'o4'], inputPer1M: 2.5, cachedPer1M: 1.25, outputPer1M: 10.0 },
 ];

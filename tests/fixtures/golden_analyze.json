@@ -12,6 +12,7 @@
   ],
   "avg_tps": null,
   "avg_ttft_s": null,
+  "best_fork_point": null,
   "burn_anomaly_multiplier": 3.19,
   "burn_cost_per_hour": 1.271,
   "burn_tokens_per_min": 50594.4,
@@ -119,6 +120,12 @@
   "post_compaction_tokens": null,
   "pre_compaction_tokens": null,
   "prefix_invalidation_detected": false,
+  "prefix_sharing": {
+    "cold_prefix_workers": 0,
+    "same_model_workers": 0,
+    "warm_prefix_workers": 0,
+    "workers": 0
+  },
   "pricing_tier": "Gemini 4 Hydrogen",
   "quota_reach_multiplier": 2.1,
   "react_error_streak": 4,

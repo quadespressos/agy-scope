@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -584,6 +585,7 @@ def record_active_session(
 _CACHE_LOCK = threading.Lock()
 _USER_TS_CACHE: dict[str, tuple[float, int, float]] = {}
 _SUBAGENT_CACHE: dict[str, tuple[float, int, bool]] = {}
+_CONV_ENTRY_CACHE: dict[str, tuple[int, int, float, float, float, dict[str, Any]]] = {}
 _USER_TS_TAIL_STEPS = (256 * 1024, 2 * 1024 * 1024, 16 * 1024 * 1024)
 
 
@@ -633,7 +635,7 @@ def last_user_step_ts(transcript_path: str | Path) -> float:
     except OSError:
         return 0.0
     with _CACHE_LOCK:
-        if len(_USER_TS_CACHE) > 512:
+        if len(_USER_TS_CACHE) > 4096:
             _USER_TS_CACHE.clear()
         _USER_TS_CACHE[key] = (st.st_mtime, st.st_size, best)
     return best
@@ -654,7 +656,7 @@ def _cached_is_subagent(transcript_path: Path, conversation_id: str) -> bool:
     except Exception:
         res = False
     with _CACHE_LOCK:
-        if len(_SUBAGENT_CACHE) > 512:
+        if len(_SUBAGENT_CACHE) > 4096:
             _SUBAGENT_CACHE.clear()
         _SUBAGENT_CACHE[key] = (st.st_mtime, st.st_size, res)
     return res
@@ -706,8 +708,10 @@ def get_active_session(workspace_path: str | None = None) -> dict[str, Any] | No
 
 def list_recent_conversations(limit: int = 15) -> list[dict[str, Any]]:
     """Discover recent local Antigravity conversations ranked by view/active/transcript recency."""
+    target_limit = max(1, limit)
     found: list[tuple[float, dict[str, Any]]] = []
     seen_ids: set[str] = set()
+    uncached: list[tuple[float, Path, Path, str, str, str, str, str, os.stat_result, float, float, str]] = []
     for root in candidate_antigravity_homes():
         base = root / "brain"
         if base.is_symlink() or not base.is_dir():
@@ -717,60 +721,142 @@ def list_recent_conversations(limit: int = 15) -> list[dict[str, Any]]:
             resolved_base = base.resolve()
             if not resolved_base.is_relative_to(resolved_root):
                 continue
-            for entry in base.iterdir():
-                if entry.is_symlink() or not entry.is_dir():
-                    continue
-                if not _VALID_CONV_ID_RE.match(entry.name) or entry.name in seen_ids:
-                    continue
-                sg_dir = entry / ".system_generated"
-                logs_dir = sg_dir / "logs"
-                tpath = logs_dir / "transcript.jsonl"
-                if sg_dir.is_symlink() or logs_dir.is_symlink() or tpath.is_symlink() or not tpath.is_file():
-                    continue
-                resolved_tp = tpath.resolve()
-                if not resolved_tp.is_relative_to(resolved_base):
-                    continue
-                st = resolved_tp.stat()
-                if st.st_size == 0:
-                    continue
-                ann_title, last_viewed_ts = _read_annotation_pbtxt(root, entry.name)
-                pb_path = root / "conversations" / f"{entry.name}.pb"
-                pb_mtime = 0.0
-                if not pb_path.is_symlink() and pb_path.is_file():
+            resolved_base_str = str(resolved_base)
+            conv_dir_str = str(resolved_root / "conversations")
+            ann_dir_str = str(resolved_root / "annotations")
+            with os.scandir(resolved_base_str) as it:
+                for entry in it:
+                    name = entry.name
+                    if not _VALID_CONV_ID_RE.match(name) or name in seen_ids:
+                        continue
                     try:
-                        if pb_path.resolve().is_relative_to(resolved_root):
-                            pb_mtime = pb_path.stat().st_mtime
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    entry_path = entry.path
+                    sg_dir_str = f"{entry_path}{os.sep}.system_generated"
+                    logs_dir_str = f"{sg_dir_str}{os.sep}logs"
+                    tpath_str = f"{logs_dir_str}{os.sep}transcript.jsonl"
+                    try:
+                        st = os.stat(tpath_str, follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                        continue
+                    pb_mtime = 0.0
+                    try:
+                        pb_st = os.stat(f"{conv_dir_str}{os.sep}{name}.pb", follow_symlinks=False)
+                        if stat.S_ISREG(pb_st.st_mode):
+                            pb_mtime = pb_st.st_mtime
                     except OSError:
                         pb_mtime = 0.0
-                is_sub = _cached_is_subagent(resolved_tp, entry.name)
-                user_ts = 0.0 if is_sub else last_user_step_ts(resolved_tp)
-                if is_sub:
-                    effective_ts = min(st.st_mtime, 1.0)  # subagents sink below real conversations
-                elif user_ts > 0:
-                    effective_ts = max(user_ts, last_viewed_ts)
-                else:
-                    effective_ts = max(st.st_mtime, last_viewed_ts, pb_mtime)
-                seen_ids.add(entry.name)
-                found.append(
-                    (
-                        effective_ts,
-                        {
-                            "conversation_id": entry.name,
-                            "title": ann_title or _extract_conversation_title(resolved_tp),
-                            "mtime": st.st_mtime,
-                            "last_viewed_ts": last_viewed_ts,
-                            "effective_ts": effective_ts,
-                            "last_user_ts": user_ts,
-                            "is_subagent": is_sub,
-                            "size_bytes": st.st_size,
-                            "transcript_path": str(resolved_tp),
-                        },
+                    ann_mtime = 0.0
+                    try:
+                        ann_st = os.stat(f"{ann_dir_str}{os.sep}{name}.pbtxt", follow_symlinks=False)
+                        if stat.S_ISREG(ann_st.st_mode):
+                            ann_mtime = ann_st.st_mtime
+                    except OSError:
+                        ann_mtime = 0.0
+                    cache_key = f"{resolved_base_str}:{name}"
+                    with _CACHE_LOCK:
+                        cached_entry = _CONV_ENTRY_CACHE.get(cache_key)
+                    if (
+                        cached_entry is not None
+                        and cached_entry[0] == st.st_mtime_ns
+                        and cached_entry[1] == st.st_size
+                        and cached_entry[2] == pb_mtime
+                        and cached_entry[3] == ann_mtime
+                    ):
+                        seen_ids.add(name)
+                        found.append((cached_entry[4], cached_entry[5]))
+                        continue
+                    seen_ids.add(name)
+                    upper_ts = max(st.st_mtime, pb_mtime, ann_mtime)
+                    uncached.append(
+                        (
+                            upper_ts,
+                            root,
+                            resolved_base,
+                            name,
+                            sg_dir_str,
+                            logs_dir_str,
+                            tpath_str,
+                            cache_key,
+                            st,
+                            pb_mtime,
+                            ann_mtime,
+                            resolved_base_str,
+                        )
                     )
-                )
         except OSError:
             continue
+    if uncached:
+        uncached.sort(key=lambda item: item[0], reverse=True)
+        min_inspect = max(target_limit * 4, 60)
+        non_sub_count = sum(1 for _, item in found if not item.get("is_subagent"))
+        inspected = 0
+        for (
+            upper_ts,
+            root,
+            resolved_base,
+            name,
+            sg_dir_str,
+            logs_dir_str,
+            tpath_str,
+            cache_key,
+            st,
+            pb_mtime,
+            ann_mtime,
+            _resolved_base_str,
+        ) in uncached:
+            if inspected >= min_inspect and non_sub_count >= target_limit:
+                break
+            inspected += 1
+            try:
+                if os.path.islink(sg_dir_str) or os.path.islink(logs_dir_str):
+                    continue
+                resolved_tp = Path(tpath_str).resolve()
+                if not resolved_tp.is_relative_to(resolved_base):
+                    continue
+            except OSError:
+                continue
+            ann_title, last_viewed_ts = _read_annotation_pbtxt(root, name)
+            is_sub = _cached_is_subagent(resolved_tp, name)
+            user_ts = 0.0 if is_sub else last_user_step_ts(resolved_tp)
+            if is_sub:
+                effective_ts = min(st.st_mtime, 1.0)  # subagents sink below real conversations
+            elif user_ts > 0:
+                effective_ts = max(user_ts, last_viewed_ts)
+            else:
+                effective_ts = max(st.st_mtime, last_viewed_ts, pb_mtime)
+            if not is_sub:
+                non_sub_count += 1
+            item_dict = {
+                "conversation_id": name,
+                "title": ann_title or _extract_conversation_title(resolved_tp),
+                "mtime": st.st_mtime,
+                "last_viewed_ts": last_viewed_ts,
+                "effective_ts": effective_ts,
+                "last_user_ts": user_ts,
+                "is_subagent": is_sub,
+                "size_bytes": st.st_size,
+                "transcript_path": str(resolved_tp),
+            }
+            with _CACHE_LOCK:
+                if len(_CONV_ENTRY_CACHE) > 4096:
+                    _CONV_ENTRY_CACHE.clear()
+                _CONV_ENTRY_CACHE[cache_key] = (
+                    st.st_mtime_ns,
+                    st.st_size,
+                    pb_mtime,
+                    ann_mtime,
+                    effective_ts,
+                    item_dict,
+                )
+            found.append((effective_ts, item_dict))
     found.sort(key=lambda item: item[0], reverse=True)
-    return [item[1] for item in found[: max(1, limit)]]
+    return [item[1] for item in found[:target_limit]]
 
 
 def find_transcript_path(
@@ -1438,6 +1524,8 @@ class _TurnWalk:
     total_uncached_in_cost: Any
     tps_samples: Any
     ttft_samples: Any
+    recent_turn_signals: Any = None
+    active_forward_progress: bool = False
 
 
 def _walk_planner_turns(
@@ -1485,6 +1573,7 @@ def _walk_planner_turns(
     roi_edit_turns = 0
     roi_error_turns = 0
     recent_sigs: list[str] = []
+    recent_turn_signals: list[dict[str, Any]] = []
     first_post_compaction_node = (
         post_compaction_planner_nodes[-1]
         if (compaction_seen and post_compaction_planner_nodes)
@@ -1653,6 +1742,8 @@ def _walk_planner_turns(
         if sig and sig.split(":", 1)[0] in _WAIT_TOOL_NAMES:
             # Waiting on background work is not thrashing; ignore for ROI/loop signatures.
             sig = ""
+        sig_is_edit = False
+        sig_is_error = False
         if sig:
             roi_tool_turns += 1
             recent_sigs.append(sig)
@@ -1661,8 +1752,21 @@ def _walk_planner_turns(
             sig_base = sig.split(":", 1)[0]
             if sig_base in _EDIT_TOOL_NAMES:
                 roi_edit_turns += 1
+                sig_is_edit = True
             if _is_tool_failure_node(pn, str(pn.get("text") or "")):
                 roi_error_turns += 1
+                sig_is_error = True
+        recent_turn_signals.append(
+            {
+                "sig": sig,
+                "sig_base": sig.split(":", 1)[0] if sig else "",
+                "is_edit": sig_is_edit,
+                "is_error": sig_is_error,
+                "output_tokens": p_out,
+            }
+        )
+        if len(recent_turn_signals) > 10:
+            recent_turn_signals.pop(0)
         if sig and sig == prev_sig:
             consec_sig += 1
         else:
@@ -1704,6 +1808,11 @@ def _walk_planner_turns(
         )
 
 
+    tail_signals = recent_turn_signals[-8:]
+    unique_edit_targets = {s["sig"] for s in tail_signals if s["is_edit"] and s["sig"]}
+    tail_errors = sum(1 for s in tail_signals if s["is_error"])
+    active_forward_progress = len(unique_edit_targets) >= 3 and tail_errors <= 1
+
     return _TurnWalk(
         cache_miss_attribution=cache_miss_attribution,
         chrono_nodes=chrono_nodes,
@@ -1734,6 +1843,8 @@ def _walk_planner_turns(
         total_uncached_in_cost=total_uncached_in_cost,
         tps_samples=tps_samples,
         ttft_samples=ttft_samples,
+        recent_turn_signals=recent_turn_signals,
+        active_forward_progress=active_forward_progress,
     )
 
 
@@ -1803,11 +1914,13 @@ def _classify_agentic_patterns(
             "Ensure isolated workspaces ('share'/'branch') or disjoint file ownership."
         )
 
+    active_forward_progress = bool(getattr(walk, "active_forward_progress", False))
+    runaway_loop_limit = DEFAULT_LOOP_STEPS * 2 if (active_forward_progress and repeated_streak < 3) else DEFAULT_LOOP_STEPS
     in_cycle = bool(
         scan.saw_swarm_tool
         or scan.saw_invoke_subagent
         or scan.subagent_msg_count >= 2
-        or scan.steps_since_user >= DEFAULT_LOOP_STEPS
+        or scan.steps_since_user >= runaway_loop_limit
         or repeated_streak >= 3
         or _safe_int(subagent_rollup.get("swarm_member_count")) > 0
     )
@@ -1855,13 +1968,49 @@ def _classify_agentic_patterns(
                     f"(+{net_climb:,} tokens). Pause and synthesize or start a clean handoff."
                 )
 
+    if not compaction_pending_turn and walk.recent_turns:
+        latest_out = _safe_int(walk.recent_turns[-1].get("output_tokens"))
+        prev_outs = sorted(
+            _safe_int(t.get("output_tokens"))
+            for t in walk.recent_turns[:-1]
+            if _safe_int(t.get("output_tokens")) > 0
+        )
+        median_out = prev_outs[len(prev_outs) // 2] if len(prev_outs) >= 3 else 0
+        if latest_out >= 16_000 or (latest_out >= 8_000 and median_out >= 200 and latest_out >= median_out * 4):
+            anomalies.append("output_spike")
+            vs_note = f" (vs {median_out:,} median)" if median_out >= 200 else ""
+            alerts.append(
+                f"Output spike: {latest_out:,} output tokens in the last turn{vs_note}. "
+                "Verify the response isn't bloated or stuck in verbose generation."
+            )
+
+    tail_sigs = (getattr(walk, "recent_turn_signals", None) or [])[-5:]
+    if not compaction_pending_turn and len(tail_sigs) >= 3:
+        edit_sigs = [s for s in tail_sigs if s.get("is_edit") and s.get("sig")]
+        unique_edits = {s["sig"] for s in edit_sigs}
+        edit_out = sum(_safe_int(s.get("output_tokens")) for s in edit_sigs)
+        no_tool_tail = tail_sigs[-3:]
+        no_tool_out = sum(_safe_int(s.get("output_tokens")) for s in no_tool_tail)
+        same_target_spin = len(edit_sigs) >= 3 and len(unique_edits) == 1 and edit_out >= 3_000 and repeated_streak < 4
+        verbose_no_tool_spin = all(
+            not s.get("sig") and _safe_int(s.get("output_tokens")) >= 2_000 for s in no_tool_tail
+        ) and no_tool_out >= 7_500
+        if same_target_spin or verbose_no_tool_spin:
+            spin_turns = len(edit_sigs) if same_target_spin else len(no_tool_tail)
+            spin_out = edit_out if same_target_spin else no_tool_out
+            anomalies.append("no_progress_spin")
+            alerts.append(
+                f"Spinning / no-progress rewrites: {spin_turns} recent turns spent {spin_out:,} output tokens "
+                "without advancing unique targets. Pause and re-scope or call prepare_clean_handoff."
+            )
+
     if _safe_int(subagent_rollup.get("swarm_member_count")) > 0 or bool(subagent_rollup.get("swarm_title")) or scan.saw_swarm_tool:
         orchestration_pattern = "swarm"
     elif concurrent_subagents >= 2:
         orchestration_pattern = "parallel"
     elif _safe_int(subagent_rollup.get("subagent_count")) >= 1 or scan.saw_invoke_subagent:
         orchestration_pattern = "coordinator"
-    elif scan.steps_since_user >= DEFAULT_LOOP_STEPS or repeated_streak >= 4 or swarm_pingpong:
+    elif scan.steps_since_user >= runaway_loop_limit or repeated_streak >= 4 or swarm_pingpong:
         orchestration_pattern = "loop"
     else:
         orchestration_pattern = "single_agent"
@@ -2324,7 +2473,9 @@ def _build_core_alerts(
                 f"without idle gap, model switch, or compaction (cause: prefix_mutation).{cause_hint}"
             )
 
-    if not compaction_pending_turn and scan.steps_since_user >= DEFAULT_LOOP_STEPS:
+    active_forward_progress = bool(getattr(walk, "active_forward_progress", False))
+    runaway_loop_limit = DEFAULT_LOOP_STEPS * 2 if (active_forward_progress and repeated_streak < 3) else DEFAULT_LOOP_STEPS
+    if not compaction_pending_turn and scan.steps_since_user >= runaway_loop_limit:
         alerts.append(
             f"Runaway-loop warning: {scan.steps_since_user} model steps since last user prompt. "
             "Pause and verify progress (or use /rewind, /fork, or /compact <next-step>)."
@@ -2643,6 +2794,65 @@ def _health_status(
     if alerts or anomalies or ruler_risk == "high":
         return "degraded"
     return "healthy"
+
+
+def _summarize_prefix_sharing(subagents: list[dict[str, Any]], parent_model: str) -> dict[str, int]:
+    """Summarize cross-agent KV prefix reuse vs. cold-start fragmentation across subagents/swarm workers."""
+    parent_base = pc.split_effort_suffix((parent_model or "").strip().lower())[0]
+    warm = 0
+    cold = 0
+    same_model = 0
+    for s in subagents:
+        if not isinstance(s, dict):
+            continue
+        hit = float(s.get("cache_hit_pct") or 0.0)
+        ctx = _safe_int(s.get("total_context"))
+        s_model = str(s.get("model") or "").strip().lower()
+        if parent_base and s_model and pc.split_effort_suffix(s_model)[0] == parent_base:
+            same_model += 1
+        if hit >= 50.0:
+            warm += 1
+        elif ctx >= 15_000 and hit < 20.0:
+            cold += 1
+    return {
+        "workers": len(subagents),
+        "warm_prefix_workers": warm,
+        "cold_prefix_workers": cold,
+        "same_model_workers": same_model,
+    }
+
+
+def _recommend_best_fork_point(
+    recent_turns: list[dict[str, Any]],
+    *,
+    compaction_ceiling: int,
+    context_pct: float,
+    repeated_streak: int,
+    zero_cache_streak: int,
+) -> dict[str, Any] | None:
+    """Return the most recent healthy turn before bloat/degradation, or None if session is healthy."""
+    if len(recent_turns) < 2:
+        return None
+    latest = recent_turns[0]
+    latest_degraded = (
+        str(latest.get("status") or "Healthy") != "Healthy"
+        or context_pct >= 65.0
+        or repeated_streak >= 3
+        or zero_cache_streak >= 2
+    )
+    if not latest_degraded:
+        return None
+    lean_limit = int(max(1, compaction_ceiling) * 0.65)
+    for t in recent_turns[1:]:
+        if str(t.get("status") or "") == "Healthy" and _safe_int(t.get("total_context_tokens")) <= lean_limit:
+            return {
+                "turn": _safe_int(t.get("turn")),
+                "created_at": str(t.get("created_at") or ""),
+                "total_context_tokens": _safe_int(t.get("total_context_tokens")),
+                "cache_hit_pct": float(t.get("cache_hit_pct") or 0.0),
+                "reason": "Most recent healthy turn before context bloat or cache/loop degradation",
+            }
+    return None
 
 
 def analyze_transcript(
@@ -3102,6 +3312,14 @@ def analyze_transcript(
         "swarm_waiting_count": subagent_rollup.get("swarm_waiting_count", 0),
         "swarm_killed_count": subagent_rollup.get("swarm_killed_count", 0),
         "swarm_stopped_count": subagent_rollup.get("swarm_stopped_count", 0),
+        "prefix_sharing": _summarize_prefix_sharing(subagent_rollup.get("subagents") or [], model_name),
+        "best_fork_point": _recommend_best_fork_point(
+            _tw.recent_turns,
+            compaction_ceiling=compaction_ceiling,
+            context_pct=round(100.0 * total_context / max(1, compaction_ceiling), 1),
+            repeated_streak=repeated_streak,
+            zero_cache_streak=zero_cache_streak,
+        ),
         "inter_turn_gap_seconds": gap_seconds,
         "learned_gap_threshold_s": gap_threshold,
         "cache_ttl_cliff_s": int(max(float(DEFAULT_CACHE_TTL_CLIFF_S), float(gap_threshold))),

@@ -25,6 +25,11 @@ SLOW_TOOL_S = 60.0
 # Rolling window for the live PreInvocation capacity warning.
 CAPACITY_WINDOW_S = 600.0
 CAPACITY_WARN_COUNT = 3
+# Thresholds for disaggregated prefill-bound vs. decode-bound vs. tiered-rehydration classification.
+PREFILL_BOUND_INPUT_TOKENS = 15_000
+DECODE_BOUND_OUTPUT_TOKENS = 1_500
+REHYDRATION_CACHE_TOKENS = 15_000
+REHYDRATION_MIN_GAP_S = 300.0
 
 _CATEGORY = {
     "PLANNER_RESPONSE": "model_thinking",
@@ -79,6 +84,17 @@ def parse_error(node: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _node_token_counts(node: dict[str, Any]) -> tuple[int, int, int]:
+    """Return (input_tokens, cache_read_tokens, output_tokens) for a transcript node."""
+    usage = node.get("usage") if isinstance(node.get("usage"), dict) else {}
+    inp = tm._safe_int(node.get("input_tokens") if "input_tokens" in node else usage.get("input_tokens"))
+    cached = tm._safe_int(
+        node.get("cache_read_tokens") if "cache_read_tokens" in node else usage.get("cache_read_tokens")
+    )
+    out = tm._safe_int(node.get("output_tokens") if "output_tokens" in node else usage.get("output_tokens"))
+    return inp, cached, out
+
+
 def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     """Split wall-clock time between consecutive steps by the type of the earlier step."""
     totals: Counter[str] = Counter()
@@ -86,6 +102,12 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     errors_by_model: Counter[str] = Counter()
     error_time_by_model: Counter[str] = Counter()
     timeouts = 0
+    prefill_turns = 0
+    prefill_s = 0.0
+    decode_turns = 0
+    decode_s = 0.0
+    rehydration_hits = 0
+    last_planner_ts: float | None = None
     first_ts = last_ts = None
     prev_ts: float | None = None
     prev: dict[str, Any] | None = None
@@ -105,6 +127,19 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
                 else _CATEGORY.get(str(prev.get("type")), "other")
             )
             totals[cat] += gap
+            if prev.get("type") == "PLANNER_RESPONSE" and cat != "user_idle":
+                inp, cached, out = _node_token_counts(prev)
+                if inp >= PREFILL_BOUND_INPUT_TOKENS and inp > out * 4:
+                    prefill_turns += 1
+                    prefill_s += gap
+                elif out >= DECODE_BOUND_OUTPUT_TOKENS and inp < PREFILL_BOUND_INPUT_TOKENS:
+                    decode_turns += 1
+                    decode_s += gap
+                planner_gap = (prev_ts - last_planner_ts) if last_planner_ts is not None else 0.0
+                if cached >= REHYDRATION_CACHE_TOKENS and planner_gap > REHYDRATION_MIN_GAP_S and inp < 5_000:
+                    rehydration_hits += 1
+            if prev.get("type") == "PLANNER_RESPONSE":
+                last_planner_ts = prev_ts
             perr = parse_error(prev)
             if perr and (perr["capacity"] or perr["http"] in (429, 503, 529)):
                 errors_by_model[perr["model"]] += 1
@@ -129,6 +164,12 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
             timeouts += 1 if perr["timeout"] else 0
 
     wall = (last_ts - first_ts) if first_ts is not None and last_ts is not None else 0.0
+    if prefill_s > decode_s * 1.5 and prefill_turns > 0:
+        dominant = "prefill"
+    elif decode_s > prefill_s * 1.5 and decode_turns > 0:
+        dominant = "decode"
+    else:
+        dominant = "balanced"
     return {
         "wall_s": round(wall),
         "seconds_by_category": {k: round(v) for k, v in totals.items()},
@@ -137,6 +178,14 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         "error_retry_s_by_model": {k: round(v) for k, v in error_time_by_model.items()},
         "timeouts": timeouts,
         "long_gaps": long_gaps[:25],
+        "inference_profile": {
+            "prefill_bound_turns": prefill_turns,
+            "prefill_bound_s": round(prefill_s, 1),
+            "decode_bound_turns": decode_turns,
+            "decode_bound_s": round(decode_s, 1),
+            "rehydration_hits": rehydration_hits,
+            "dominant_bottleneck": dominant,
+        },
     }
 
 
@@ -219,6 +268,14 @@ def format_report(result: dict[str, Any]) -> str:
     if slow:
         sample = ", ".join(f"step {s.get('step')} ({s.get('seconds')}s)" for s in slow[:5])
         lines.append(f"Slow tool calls (>= {int(SLOW_TOOL_S)}s): {len(slow)} ({sample})")
+    prof = result.get("inference_profile") or {}
+    if prof.get("prefill_bound_turns") or prof.get("decode_bound_turns") or prof.get("rehydration_hits"):
+        lines.append(
+            f"Inference profile ({prof.get('dominant_bottleneck', 'balanced')}): "
+            f"{prof.get('prefill_bound_turns', 0)} prefill-bound ({prof.get('prefill_bound_s', 0)}s), "
+            f"{prof.get('decode_bound_turns', 0)} decode-bound ({prof.get('decode_bound_s', 0)}s), "
+            f"{prof.get('rehydration_hits', 0)} tiered-cache rehydration hits"
+        )
     return "\n".join(lines)
 
 

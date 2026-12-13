@@ -468,6 +468,35 @@ def _first_file_sig(rel_paths: tuple[str, ...], *, bucket_s: int = 0) -> str:
     return "0"
 
 
+_TELEMETRY_REPORT_CACHE: dict[str, tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = {}
+
+
+def _telemetry_db_sig() -> tuple[str, str]:
+    db_p = tl.default_db_path()
+    db_wal = Path(f"{db_p}-wal")
+    db_main_mtime = db_p.stat().st_mtime_ns if db_p.is_file() else 0
+    db_wal_sig = f"{db_wal.stat().st_mtime_ns}:{db_wal.stat().st_size}" if db_wal.is_file() else "0"
+    return str(db_p), f"{db_main_mtime}:{db_wal_sig}"
+
+
+def _get_cached_telemetry_reports() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    db_key, db_sig = _telemetry_db_sig()
+    cache_key = f"{db_key}:{db_sig}"
+    with _CACHE_LOCK:
+        hit = _TELEMETRY_REPORT_CACHE.get(cache_key)
+    if hit is not None:
+        return hit
+    insights = tl.get_learned_insights()
+    daily_trends = tl.get_daily_trends(days=7)
+    weekly_report = tl.get_weekly_report(days=7)
+    res = (insights, daily_trends, weekly_report)
+    with _CACHE_LOCK:
+        if len(_TELEMETRY_REPORT_CACHE) > 8:
+            _TELEMETRY_REPORT_CACHE.clear()
+        _TELEMETRY_REPORT_CACHE[cache_key] = res
+    return res
+
+
 def _compute_etag(args: dict[str, Any]) -> str:
     path = tm.find_transcript_path(
         conversation_id=args.get("conversation_id"),
@@ -479,11 +508,7 @@ def _compute_etag(args: dict[str, Any]) -> str:
     try:
         st = path.stat()
         conv_id = path.parents[2].name if len(path.parents) >= 3 else path.name
-        db_p = tl.default_db_path()
-        db_wal = Path(f"{db_p}-wal")
-        db_main_mtime = db_p.stat().st_mtime_ns if db_p.is_file() else 0
-        db_wal_sig = f"{db_wal.stat().st_mtime_ns}:{db_wal.stat().st_size}" if db_wal.is_file() else "0"
-        db_mtime = f"{db_main_mtime}:{db_wal_sig}"
+        _, db_mtime = _telemetry_db_sig()
         swarm_sig = "0"
         m_sig = "0"
         members: dict[str, Any] = {}
@@ -568,18 +593,18 @@ def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
         conversation_id=args.get("conversation_id"),
         auto_discover=True,
     )
-    insights = tl.get_learned_insights()
-    daily_trends = tl.get_daily_trends(days=7)
-    weekly_report = tl.get_weekly_report(days=7)
+    insights, daily_trends, weekly_report = _get_cached_telemetry_reports()
     storage = _get_cached_storage_bloat()
-    active_session = tm.get_active_session()
+    conversations = tm.list_recent_conversations(limit=15)
+    active_session = None
+    if not args.get("workspace_path"):
+        active_session = tm._read_active_session_file()
     ws_path = (
         args.get("workspace_path")
         or (active_session.get("workspace_path") if active_session else None)
         or os.getcwd()
     )
     rule_bloat = tm.audit_rule_bloat(workspace_path=ws_path)
-    conversations = tm.list_recent_conversations(limit=15)
     ls_diagnostics = qc.scan_language_server_log()
     top_context_eaters = tm.compute_top_context_eaters(metrics.get("path")) if metrics.get("found") else []
     token_saver = _load_token_saver_summary()
@@ -790,7 +815,7 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "structuredContent": {**cached_handoff, "deduplicated": True},
             }
         if name == "app_prepare_clean_handoff":
-            active_session = tm.get_active_session()
+            active_session = tm._read_active_session_file()
             ws_path = (active_session.get("workspace_path") if active_session else None) or os.getcwd()
             project = Path(ws_path).name or "default"
             _save_handoff_to_mem(

@@ -228,5 +228,85 @@ class MalformedLinesDegraded(unittest.TestCase):
         self.assertEqual(res["total_context_tokens"], 50_000, "good lines are still analysed")
 
 
+class TokenMisuseAndProgressSuppression(unittest.TestCase):
+    def _run_rows(self, rows: list[dict]):
+        with tempfile.TemporaryDirectory() as td:
+            tp = Path(td) / "brain" / "c-misuse" / ".system_generated" / "logs" / "transcript.jsonl"
+            tp.parent.mkdir(parents=True)
+            tp.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            return tm.analyze_transcript(
+                transcript_path=tp, db_path=Path(td) / "s.db", include_quota=False, hook_mode=True
+            )
+
+    def test_output_spike_ratio_and_absolute(self):
+        walk_ratio = _walk(
+            recent_turns=[
+                {"output_tokens": 500},
+                {"output_tokens": 600},
+                {"output_tokens": 550},
+                {"output_tokens": 9_000},
+            ]
+        )
+        res, alerts = _classify(walk=walk_ratio)
+        self.assertIn("output_spike", res.anomalies)
+        self.assertTrue(any(a.startswith("Output spike:") for a in alerts))
+
+        walk_abs = _walk(recent_turns=[{"output_tokens": 16_500}])
+        res_abs, _ = _classify(walk=walk_abs)
+        self.assertIn("output_spike", res_abs.anomalies)
+
+        walk_ok = _walk(
+            recent_turns=[
+                {"output_tokens": 4_000},
+                {"output_tokens": 4_500},
+                {"output_tokens": 4_200},
+                {"output_tokens": 8_500},
+            ]
+        )
+        res_ok, _ = _classify(walk=walk_ok)
+        self.assertNotIn("output_spike", res_ok.anomalies)
+
+    def test_no_progress_spin_same_target_and_verbose_no_tool(self):
+        walk_same = _walk(
+            recent_turn_signals=[
+                {"sig": "edit_file:/repo/a.py", "is_edit": True, "output_tokens": 1_200},
+                {"sig": "view_file:/repo/a.py", "is_edit": False, "output_tokens": 200},
+                {"sig": "edit_file:/repo/a.py", "is_edit": True, "output_tokens": 1_200},
+                {"sig": "edit_file:/repo/a.py", "is_edit": True, "output_tokens": 1_200},
+            ]
+        )
+        res_same, alerts_same = _classify(walk=walk_same, repeated_streak=2)
+        self.assertIn("no_progress_spin", res_same.anomalies)
+        self.assertTrue(any(a.startswith("Spinning / no-progress rewrites:") for a in alerts_same))
+
+        walk_notool = _walk(
+            recent_turn_signals=[
+                {"sig": "", "is_edit": False, "output_tokens": 2_600},
+                {"sig": "", "is_edit": False, "output_tokens": 2_600},
+                {"sig": "", "is_edit": False, "output_tokens": 2_600},
+            ]
+        )
+        res_notool, _ = _classify(walk=walk_notool)
+        self.assertIn("no_progress_spin", res_notool.anomalies)
+
+    def test_active_forward_progress_suppresses_false_positive_runaway_loop(self):
+        rows = [{"type": "USER_EXPLICIT", "created_at": "2026-12-02T10:00:00Z"}]
+        for i in range(28):
+            rows.append(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": f"2026-12-02T10:00:{10 + i:02d}Z",
+                    "model": "gemini-4-hydrogen-medium",
+                    "input_tokens": 2_000,
+                    "cache_read_tokens": 35_000,
+                    "output_tokens": 350,
+                    "tool_calls": [{"name": "edit_file", "arguments": {"Path": f"/repo/mod_{i % 5}.py"}}],
+                }
+            )
+        res = self._run_rows(rows)
+        self.assertFalse(any(a.startswith("Runaway-loop warning:") for a in res["alerts"]))
+        self.assertNotEqual(res["orchestration_pattern"], "loop")
+
+
 if __name__ == "__main__":
     unittest.main()

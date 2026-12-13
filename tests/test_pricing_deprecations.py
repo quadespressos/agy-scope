@@ -32,7 +32,7 @@ class TestModelDeprecations(unittest.TestCase):
             self.assertIn("2026-12-15", info["message"])
 
     def test_gemini_25_deprecations_and_flash_lite_exclusion(self) -> None:
-        for model in ("gemini-2.5-pro", "gemini-2.5-pro-medium", "gemini-2.5-pro-preview-06-05", "gemini-2.5-flash"):
+        for model in ("gemini-2.5-pro", "gemini-2.5-pro-medium", "gemini-2.5-pro-preview-06-05"):
             info = pc.get_model_deprecation_info(model)
             self.assertIsNotNone(info, model)
             assert info is not None
@@ -41,8 +41,37 @@ class TestModelDeprecations(unittest.TestCase):
             self.assertEqual(info["replacement"], "gemini-3.8-flash")
             self.assertTrue(info["auto_routes"])
 
+        flash_info = pc.get_model_deprecation_info("gemini-2.5-flash")
+        self.assertIsNotNone(flash_info)
+        assert flash_info is not None
+        self.assertEqual(flash_info["status"], "deprecated")
+        self.assertEqual(flash_info["shutdown_date"], "2026-12-01")
+        self.assertEqual(flash_info["replacement"], "gemini-3.5-flash-lite")
+        self.assertTrue(flash_info["auto_routes"])
+
         # gemini-2.5-flash-lite remains supported and must not be flagged
         self.assertIsNone(pc.get_model_deprecation_info("gemini-2.5-flash-lite"))
+
+    def test_mid_december_audio_and_tts_deprecations(self) -> None:
+        lyria = pc.get_model_deprecation_info("lyria-realtime-exp")
+        self.assertIsNotNone(lyria)
+        assert lyria is not None
+        self.assertEqual(lyria["shutdown_date"], "2026-12-15")
+        self.assertFalse(lyria["auto_routes"])
+
+        for tts in ("gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts"):
+            info = pc.get_model_deprecation_info(tts)
+            self.assertIsNotNone(info, tts)
+            assert info is not None
+            self.assertEqual(info["shutdown_date"], "2026-12-18")
+            self.assertEqual(info["replacement"], "gemini-3.8-flash-tts")
+            self.assertFalse(info["auto_routes"])
+
+    def test_gemini_4_live_pricing(self) -> None:
+        self.assertEqual(pc._resolve_pricing("gemini-4-live", _NO_HOMES), (0.75, 0.075, 4.50, "Gemini 4 Live"))
+        self.assertEqual(pc._resolve_pricing("gemini-4-live-translate", _NO_HOMES), (3.50, 0.35, 21.00, "Gemini 4 Live Translate"))
+        self.assertIsNone(pc.get_model_deprecation_info("gemini-4-live"))
+        self.assertIsNone(pc.get_model_deprecation_info("gemini-4-live-translate"))
 
     def test_current_models_not_flagged_and_copy_returned(self) -> None:
         for model in (
@@ -88,6 +117,45 @@ class TestDec2026PricingAlignment(unittest.TestCase):
         cost, _, tier = pc.estimate_turn_cost("gemini-omni-1.2-flash", 1_000_000, 0, 1_000_000, _NO_HOMES)
         self.assertEqual(tier, "Gemini Omni 1.2 Flash")
         self.assertAlmostEqual(cost, 10.50)
+
+    def test_titlebar_companion_pricing_parity(self) -> None:
+        import re
+
+        src = (ROOT / "scripts" / "titlebar_companion.mjs").read_text(encoding="utf-8")
+        m = re.search(r"const PRICING_TIERS = \[(.*?)\];", src, re.DOTALL)
+        self.assertIsNotNone(m, "PRICING_TIERS not found in titlebar_companion.mjs")
+        assert m is not None
+        block = m.group(1)
+        tiers: list[tuple[list[str], tuple[float, float, float]]] = []
+        for entry in re.finditer(
+            r"needles:\s*\[([^\]]+)\],\s*inputPer1M:\s*([\d.]+),\s*cachedPer1M:\s*([\d.]+),\s*outputPer1M:\s*([\d.]+)",
+            block,
+            re.DOTALL,
+        ):
+            needles = [n.strip().strip("'\"") for n in entry.group(1).split(",") if n.strip()]
+            rates = (float(entry.group(2)), float(entry.group(3)), float(entry.group(4)))
+            tiers.append((needles, rates))
+
+        for model in (
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-omni-1.2-flash",
+            "gemini-4-live",
+            "gemini-4-live-translate",
+            "gemini-transcribe-1",
+            "gemini-transcribe-live-1",
+            "gemini-nano-banana-3",
+            "genie-4",
+            "gemini-4-hydrogen-medium",
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-haiku-4-5",
+        ):
+            py_rates = pc._resolve_pricing(model, _NO_HOMES)[:3]
+            js_rates = next((r for ns, r in tiers if any(n in model.lower() for n in ns)), None)
+            self.assertEqual(js_rates, py_rates, f"Mismatch for {model}: js={js_rates} py={py_rates}")
 
 
 class TestDoctorDeprecationChecks(unittest.TestCase):

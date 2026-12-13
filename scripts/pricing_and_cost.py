@@ -17,6 +17,8 @@ _MODEL_PRICING: list[tuple[tuple[str, ...], tuple[float, float, float, str]]] = 
     (("3.8-flash", "gemini-3.8-flash", "3.6-flash", "gemini-3.6-flash"), (0.75, 0.075, 3.75, "Gemini 3.8 Flash")),
     (("omni-1.2-flash", "gemini-omni-1.2-flash", "omni-flash"), (1.50, 0.15, 9.00, "Gemini Omni 1.2 Flash")),
     (("flash",), (0.30, 0.075, 2.50, "Flash")),
+    (("4-live-translate", "gemini-4-live-translate"), (3.50, 0.35, 21.00, "Gemini 4 Live Translate")),
+    (("4-live", "gemini-4-live"), (0.75, 0.075, 4.50, "Gemini 4 Live")),
     (("transcribe-live-1", "gemini-transcribe-live-1"), (2.50, 0.25, 15.00, "Gemini Transcribe Live 1")),
     (("transcribe-1", "gemini-transcribe-1"), (1.25, 0.125, 7.50, "Gemini Transcribe 1")),
     (("nano-banana-3", "gemini-nano-banana-3"), (1.50, 0.15, 7.50, "Gemini Nano Banana 3")),
@@ -28,6 +30,17 @@ _MODEL_PRICING: list[tuple[tuple[str, ...], tuple[float, float, float, str]]] = 
     (("pro", "gemini-4", "gemini-3", "gemini-2.5"), (1.25, 0.3125, 10.00, "Gemini Pro")),
 ]
 _DEFAULT_PRICING = (1.50, 0.075, 7.50, "Gemini 4 Hydrogen")
+_LOCAL_PRICING = (0.0, 0.0, 0.0, "Local / Self-Hosted ($0)")
+_LOCAL_ENGINE_RE = re.compile(
+    r"(?:^|/)(?:vllm|sglang|litert(?:-lm)?|ollama|llamacpp|llama\.cpp|local)\b|"
+    r"\b(?:localhost|127\.0\.0\.1|0\.0\.0\.0)(?::\d+)?\b",
+    re.IGNORECASE,
+)
+
+
+def is_local_model(model: str) -> bool:
+    """Return True when the model/endpoint identifier refers to a local or self-hosted engine."""
+    return bool(_LOCAL_ENGINE_RE.search(model or ""))
 
 _DEPRECATED_MODELS: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
     (
@@ -47,7 +60,7 @@ _DEPRECATED_MODELS: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
     ),
     (
         "gemini-2.5-pro",
-        (),
+        ("gemini-2.5-pro-preview-tts",),
         {
             "model": "gemini-2.5-pro",
             "status": "deprecated",
@@ -61,15 +74,60 @@ _DEPRECATED_MODELS: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
     ),
     (
         "gemini-2.5-flash",
-        ("gemini-2.5-flash-lite",),
+        ("gemini-2.5-flash-lite", "gemini-2.5-flash-preview-tts"),
         {
             "model": "gemini-2.5-flash",
             "status": "deprecated",
             "shutdown_date": "2026-12-01",
-            "replacement": "gemini-3.8-flash",
+            "replacement": "gemini-3.5-flash-lite",
             "auto_routes": True,
             "message": (
-                "gemini-2.5-flash was deprecated on 2026-12-01 and automatically routes to gemini-3.8-flash."
+                "gemini-2.5-flash was deprecated on 2026-12-01 and automatically routes to gemini-3.5-flash-lite."
+            ),
+        },
+    ),
+    (
+        "lyria-realtime-exp",
+        (),
+        {
+            "model": "lyria-realtime-exp",
+            "status": "deprecated",
+            "shutdown_date": "2026-12-15",
+            "replacement": "lyria-3.5",
+            "auto_routes": False,
+            "message": (
+                "lyria-realtime-exp is deprecated and shutting down on 2026-12-15 "
+                "(no auto-reroute; migrate to lyria-3.5 or lyria-3-clip-preview)."
+            ),
+        },
+    ),
+    (
+        "gemini-2.5-flash-preview-tts",
+        (),
+        {
+            "model": "gemini-2.5-flash-preview-tts",
+            "status": "deprecated",
+            "shutdown_date": "2026-12-18",
+            "replacement": "gemini-3.8-flash-tts",
+            "auto_routes": False,
+            "message": (
+                "gemini-2.5-flash-preview-tts is deprecated and shutting down on 2026-12-18 "
+                "(no auto-reroute; migrate to gemini-3.8-flash-tts)."
+            ),
+        },
+    ),
+    (
+        "gemini-2.5-pro-preview-tts",
+        (),
+        {
+            "model": "gemini-2.5-pro-preview-tts",
+            "status": "deprecated",
+            "shutdown_date": "2026-12-18",
+            "replacement": "gemini-3.8-flash-tts",
+            "auto_routes": False,
+            "message": (
+                "gemini-2.5-pro-preview-tts is deprecated and shutting down on 2026-12-18 "
+                "(no auto-reroute; migrate to gemini-3.8-flash-tts)."
             ),
         },
     ),
@@ -220,7 +278,10 @@ def _load_custom_pricing(
 def _compaction_ceiling_for_model(model: str) -> tuple[int, int]:
     """Return (effective_compaction_ceiling, native_context_limit) for a model family."""
     m = (model or "").lower()
-    if any(k in m for k in ("flash-lite", "flash_lite", "flash")):
+    if is_local_model(m):
+        native_limit = 1_048_576
+        default_ceiling = 128_000
+    elif any(k in m for k in ("flash-lite", "flash_lite", "flash")):
         native_limit = 1_048_576
         default_ceiling = 128_000
     elif any(k in m for k in ("opus", "sonnet", "claude", "gpt", "o1", "o3", "o4")):
@@ -254,6 +315,8 @@ def _resolve_pricing(
     for needles, rates in _load_custom_pricing(homes_fn):
         if any(n in m for n in needles):
             return rates
+    if is_local_model(m):
+        return _LOCAL_PRICING
     claude = _resolve_claude_pricing(m)
     if claude is not None:
         return claude

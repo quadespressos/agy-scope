@@ -257,6 +257,8 @@ _CRITICAL_PREFIXES = (
     "Model mismatch:",
     "Thinking level",
     "Context spike",
+    "Output spike:",
+    "Spinning / no-progress rewrites:",
     "30m idle wakeup",
     "Interrupted subagent",
     "Prefix invalidation:",
@@ -295,8 +297,8 @@ _ALERT_PRIORITY_TIERS: tuple[tuple[str, ...], ...] = (
     ("Open AGY Scope:", "CRITICAL SILENT BLOAT:", "URGENT:"),
     ("Stalled worker:", "Loop thrash:", "Swarm worker thrashing:", "Capacity fan-out:", "Capacity:", "Straggler:"),
     ("Prefix invalidation:", "Cache-miss streak:"),
-    ("Tool thrashing:", "Identical tool-call", "ReAct error cascade:", "Swarm/loop ping-pong:", "Runaway-loop"),
-    ("Context rot risk:", "Tool-output bloat:", "Context spike"),
+    ("Tool thrashing:", "Identical tool-call", "ReAct error cascade:", "Swarm/loop ping-pong:", "Spinning / no-progress rewrites:", "Runaway-loop"),
+    ("Context rot risk:", "Tool-output bloat:", "Context spike", "Output spike:"),
     ("Compaction detected:", "Post-compaction", "Pinned memory"),
 )
 

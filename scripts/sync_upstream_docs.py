@@ -300,6 +300,9 @@ IMPACT_RULES: list[dict[str, Any]] = [
             r"token",
             r"deprecat|shutting down",
             r"interactions api",
+            r"\bbanked\b|\bvault\b",
+            r"\bdeferred\b|\bflex[- ]inference\b",
+            r"live[- ]translate|transcribe|nano[- ]banana",
         ],
         "targets": [
             "scripts/pricing_and_cost.py",
