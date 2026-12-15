@@ -13,6 +13,7 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import os
 import statistics
 import sys
@@ -103,6 +104,16 @@ def _invoke_hook(event: str, payload: dict[str, Any]) -> dict[str, Any]:
     return out if isinstance(out, dict) else {}
 
 
+def _nearest_rank_index(n: int, q: float) -> int:
+    """0-based index of the nearest-rank q-quantile (ceil(q*n) - 1) in a sorted list of n samples.
+
+    int(q*n) overshoots by one whenever q*n is a whole number (n=20 -> index 19, the max, instead of 18).
+    """
+    if n <= 0:
+        return 0
+    return max(0, min(n - 1, math.ceil(q * n - 1e-9) - 1))
+
+
 def _run_arm(enabled: bool, scenarios: list[dict[str, Any]], state_dir: Path) -> dict[str, Any]:
     latencies_ms: list[float] = []
     interventions = 0
@@ -134,7 +145,7 @@ def _run_arm(enabled: bool, scenarios: list[dict[str, Any]], state_dir: Path) ->
             results.append({"id": sc["id"], "triggered": triggered, "latency_ms": dt_ms, "output": out})
 
     sorted_lat = sorted(latencies_ms)
-    p95_idx = max(0, min(len(sorted_lat) - 1, int(0.95 * len(sorted_lat))))
+    p95_idx = _nearest_rank_index(len(sorted_lat), 0.95)
     return {
         "enabled": enabled,
         "scenarios": len(scenarios),

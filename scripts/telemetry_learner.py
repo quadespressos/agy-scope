@@ -10,18 +10,19 @@ Records per-turn (model, context_tokens, cache_hit_pct, inter_turn_gap_s) into
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import sys
-import tempfile
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-import pricing_and_cost as pc
-
 import home_paths as hp
+
+# pricing_and_cost (datetime + regex compiles) is imported lazily by the cost helpers below: the PreToolUse
+# hook only needs the streak table and must not pay for it.
 
 DEFAULT_GAP_THRESHOLD_S = 120.0
 DEFAULT_RAM_TTL_CLIFF_S = 300
@@ -143,6 +144,8 @@ def _migrate_legacy_db_if_needed(target: Path) -> bool:
     src_conn: sqlite3.Connection | None = None
     dst_conn: sqlite3.Connection | None = None
     try:
+        import tempfile  # noqa: PLC0415 - lazy: only the one-time legacy migration needs it (hook startup cost)
+
         with tempfile.NamedTemporaryFile(
             dir=str(target.parent),
             prefix=f".{target.name}.",
@@ -178,6 +181,23 @@ def _migrate_legacy_db_if_needed(target: Path) -> bool:
     return False
 
 
+_SCHEMA_FINGERPRINT: list[int] = []
+
+
+def _schema_fingerprint() -> int:
+    """Stable positive int32 derived from _connect's DDL/migration constants.
+
+    Any edit to the schema statements in _connect changes it, so existing DBs re-run the (idempotent)
+    migration once instead of relying on a hand-bumped version number.
+    """
+    if not _SCHEMA_FINGERPRINT:
+        import zlib  # noqa: PLC0415
+
+        parts = [repr(c) for c in _connect.__code__.co_consts if isinstance(c, (str, tuple))]
+        _SCHEMA_FINGERPRINT.append((zlib.crc32("\n".join(parts).encode("utf-8")) & 0x3FFFFFFF) | 0x40000000)
+    return _SCHEMA_FINGERPRINT[0]
+
+
 def _connect(db_path: Path | None = None) -> sqlite3.Connection:
     path = (db_path or default_db_path()).resolve()
     key = str(path)
@@ -188,6 +208,16 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
             if not path.exists():
                 _migrate_legacy_db_if_needed(path)
     conn = sqlite3.connect(str(path), timeout=1.5)
+    # Hooks open this DB from a fresh process several times per turn. By default, closing the last connection
+    # checkpoints the WAL, fsyncs and deletes it, and the next writer re-creates and syncs a new WAL header
+    # (~5-6ms per open/close pair on WSL2/ext4). Leaving the WAL in place keeps that off the hot path; SQLite's
+    # automatic checkpoint (every ~1000 pages) still folds it back into the main file. Python >= 3.12 only.
+    _no_ckpt = getattr(sqlite3, "SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE", None)
+    if _no_ckpt is not None and hasattr(conn, "setconfig"):
+        try:
+            conn.setconfig(_no_ckpt, True)
+        except sqlite3.Error:
+            pass
     try:
         conn.execute("PRAGMA busy_timeout=1500;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -197,6 +227,15 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
         with _INIT_LOCK:
             if key in _INITIALIZED_DBS and path.exists():
                 return conn
+            try:
+                # Every hook is a fresh process, so the in-memory _INITIALIZED_DBS set is always empty there.
+                # A DB already migrated by this exact schema code carries its fingerprint in user_version:
+                # skip the ~20 DDL statements (and their write transaction) on every hook invocation.
+                if conn.execute("PRAGMA user_version").fetchone()[0] == _schema_fingerprint():
+                    _INITIALIZED_DBS.add(key)
+                    return conn
+            except Exception:
+                pass
             try:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute(
@@ -240,10 +279,15 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
                     )
                     """
                 )
-                try:
-                    conn.execute("ALTER TABLE conversation_milestones ADD COLUMN last_compaction_count INTEGER DEFAULT 0")
-                except sqlite3.OperationalError:
-                    pass
+                for _cm_col in (
+                    "last_compaction_count INTEGER DEFAULT 0",
+                    "loop_steps INTEGER DEFAULT 0",
+                    "loop_level INTEGER DEFAULT -1",
+                ):
+                    try:
+                        conn.execute(f"ALTER TABLE conversation_milestones ADD COLUMN {_cm_col}")
+                    except sqlite3.OperationalError:
+                        pass
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS model_ceilings (
@@ -345,6 +389,7 @@ def _connect(db_path: Path | None = None) -> sqlite3.Connection:
                     )
                     """
                 )
+                conn.execute(f"PRAGMA user_version = {_schema_fingerprint()}")
                 conn.commit()
                 _INITIALIZED_DBS.add(key)
             except Exception:
@@ -430,6 +475,8 @@ def _insert_turn_row(
     cache_savings_usd: float | None = None,
 ) -> None:
     if cost_usd is None or cache_savings_usd is None:
+        import pricing_and_cost as pc  # noqa: PLC0415 - lazy (hook startup cost)
+
         est_cost, est_savings, _ = pc.estimate_turn_cost(
             model or "unknown",
             max(0, int(input_tokens)),
@@ -513,6 +560,12 @@ def record_new_turns(
             if ctx <= 0:
                 continue
             gap = t.get("gap_seconds")
+            # Reuse the analyzer's per-turn cost: it already includes the cache-write surcharge and the
+            # date-gated (turn created_at) multiplier, which a re-estimate from tokens alone cannot see.
+            row_cost = _finite_nonneg(t.get("cost_usd"))
+            row_savings = _finite_nonneg(t.get("cache_savings_usd"))
+            if row_cost is None or row_savings is None:
+                row_cost = row_savings = None
             _insert_turn_row(
                 conn,
                 conversation_id=conversation_id,
@@ -526,6 +579,8 @@ def record_new_turns(
                 output_tokens=out,
                 weighted_burn_tokens=weighted_burn(inp, cached, out, model),
                 created_at_ts=ts,
+                cost_usd=row_cost,
+                cache_savings_usd=row_savings,
             )
             inserted += 1
             if ts > newest:
@@ -686,6 +741,47 @@ def reset_milestones_on_compaction(
     return True
 
 
+def check_and_mark_loop_level(
+    conversation_id: str,
+    steps_since_user: int,
+    level: int,
+    *,
+    db_path: Path | None = None,
+) -> bool:
+    """Return True when a runaway loop reached a higher escalation ``level`` than already alerted this run.
+
+    ``level`` is -1 below the loop limit, else 0, 1, 2, ... (limit, 2x, 4x the base). A step count lower than the
+    stored one means a new user prompt started a new run, so the run's level resets (a limit that flips between
+    1x and 2x on forward progress never resets it). Writes only on transitions.
+    """
+    if not conversation_id:
+        return level >= 0
+    steps = max(0, int(steps_since_user or 0))
+    with _open_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT loop_steps, loop_level FROM conversation_milestones WHERE conversation_id = ?",
+            (conversation_id,),
+        ).fetchone()
+        prev_steps = int(row[0] or 0) if row else 0
+        prev_level = int(row[1]) if (row and row[1] is not None) else -1
+        if steps < prev_steps:
+            prev_level = -1  # a new run since the last stored step count
+        fire = level >= 0 and level > prev_level
+        if fire or (row and steps < prev_steps):
+            conn.execute(
+                """
+                INSERT INTO conversation_milestones (conversation_id, warned_120k, warned_140k, loop_steps, loop_level)
+                VALUES (?, 0, 0, ?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    loop_steps = excluded.loop_steps,
+                    loop_level = excluded.loop_level
+                """,
+                (conversation_id, steps, max(level, prev_level) if level >= 0 else -1),
+            )
+            conn.commit()
+    return fire
+
+
 def check_and_mark_gap_warning(
     conversation_id: str,
     *,
@@ -759,7 +855,17 @@ def learned_gap_threshold(model: str, db_path: Path | None = None) -> float:
 
 def _ceiling_pool_key(model: str) -> str:
     """Normalize model ID by stripping thinking-effort suffixes so variants pool compaction data."""
+    import pricing_and_cost as pc  # noqa: PLC0415 - lazy (hook startup cost)
+
     return pc.split_effort_suffix((model or "").strip().lower())[0]
+
+
+def _finite_nonneg(value: Any) -> float | None:
+    """float(value) when it is a finite number >= 0 (bools excluded), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    f = float(value)
+    return f if math.isfinite(f) and f >= 0 else None
 
 
 def _json_int_list(raw: Any) -> list[int]:
@@ -771,7 +877,37 @@ def _json_int_list(raw: Any) -> list[int]:
         return []
     if not isinstance(parsed, list):
         return []
-    return [int(x) for x in parsed if isinstance(x, (int, float)) and x > 0]
+    # json.loads accepts Infinity/NaN; int(inf) raises OverflowError, so keep finite positives only.
+    return [
+        int(x)
+        for x in parsed
+        if isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and x > 0
+    ]
+
+
+# transcript_metrics tags the event key of a user-initiated /compact with this prefix.
+MANUAL_COMPACTION_KEY_PREFIX = "manual|"
+# Auto-compaction samples below this share of the model table's ceiling are discarded (a manual /compact recorded
+# before manual detection existed, e.g. 150K on a 512K hydrogen window); a lone sample needs the higher share.
+_MIN_COMPACTION_SAMPLE_SHARE = 0.5
+_MIN_SINGLE_COMPACTION_SAMPLE_SHARE = 0.75
+
+
+def _plausible_compaction_samples(samples: list[int], model: str) -> list[int]:
+    """Keep the compaction samples that can be the model's automatic compaction point.
+
+    Rows persisted before manual /compact detection may hold user-initiated compactions at any size, so samples
+    far below the table ceiling are dropped, and a single remaining sample must be close to the ceiling.
+    """
+    if not samples:
+        return []
+    import pricing_and_cost as pc  # noqa: PLC0415 - lazy (hook startup cost)
+
+    table_ceiling = pc._compaction_ceiling_for_model(_ceiling_pool_key(model) or model)[0]
+    kept = [x for x in samples if x >= int(table_ceiling * _MIN_COMPACTION_SAMPLE_SHARE)]
+    if len(kept) == 1 and kept[0] < int(table_ceiling * _MIN_SINGLE_COMPACTION_SAMPLE_SHARE):
+        return []
+    return kept
 
 
 def _upsert_model_ceiling(
@@ -792,6 +928,8 @@ def _upsert_model_ceiling(
         history_json = json.dumps(hist[-20:])
     # Distinct context sizes seen above the family default ceiling: one spike alone never raises the ceiling.
     high_water = _json_int_list(row[1] if row else None)
+    import pricing_and_cost as pc  # noqa: PLC0415 - lazy (hook startup cost)
+
     default_ceiling = pc._compaction_ceiling_for_model(key)[0]
     if total_context_tokens > int(default_ceiling * 1.05) and int(total_context_tokens) not in high_water:
         high_water = sorted(high_water + [int(total_context_tokens)])[-20:]
@@ -835,11 +973,15 @@ def record_model_ceiling_observation(
 
     Each compaction is counted once: the PostInvocation hook re-reports the same pre-compaction size on every
     turn while the compaction is inside the tail window. Events are keyed on (conversation_id, compaction_key)
-    when given, else (conversation_id or model pool, pre-compaction tokens).
+    when given, else (conversation_id or model pool, pre-compaction tokens). A ``compaction_key`` starting with
+    MANUAL_COMPACTION_KEY_PREFIX (a user-initiated /compact) is never learned as the auto-compaction point.
     """
     if not model or total_context_tokens <= 0:
         return
     pre_tok = int(pre_compaction_tokens) if (pre_compaction_tokens and pre_compaction_tokens >= 50000) else 0
+    if str(compaction_key or "").startswith(MANUAL_COMPACTION_KEY_PREFIX):
+        # A user /compact can happen at any size: it says nothing about where the model auto-compacts.
+        pre_tok = 0
     pool_key = _ceiling_pool_key(model)
     with _open_conn(db_path) as conn:
         if pre_tok > 0:
@@ -881,23 +1023,19 @@ def get_compaction_guides(
                 last_pre = max(last_pre, int(row[0] or 0))
                 comp_samples = max(comp_samples, int(row[1] or 0))
                 if row[2]:
-                    try:
-                        parsed = json.loads(row[2])
-                        if isinstance(parsed, list):
-                            cand = [int(x) for x in parsed if isinstance(x, (int, float)) and x > 0]
-                            if len(cand) > len(samples_list):
-                                samples_list = cand
-                    except Exception:
-                        pass
+                    cand = _json_int_list(row[2])
+                    if len(cand) > len(samples_list):
+                        samples_list = cand
                 if samples_list:
                     break
 
     observed: int | None = None
-    if samples_list:
-        s = sorted(samples_list)
+    plausible = _plausible_compaction_samples(samples_list, model)
+    if plausible:
+        s = sorted(plausible)
         mid = len(s) // 2
         observed = s[mid] if len(s) % 2 == 1 else (s[mid - 1] + s[mid]) // 2
-    elif comp_samples >= 1 and last_pre > 0:
+    elif not samples_list and comp_samples >= 1 and last_pre > 0 and _plausible_compaction_samples([last_pre], model):
         observed = last_pre
 
     getting_heavy = int(observed * 0.75) if observed else int(default_ceiling * 0.62)
@@ -937,7 +1075,7 @@ def learned_compaction_ceiling(model: str, default_ceiling: int, db_path: Path |
                 break
     if not row:
         return default_ceiling
-    hist = sorted(_json_int_list(row[0]))
+    hist = sorted(_plausible_compaction_samples(_json_int_list(row[0]), model))
     if len(hist) >= 2:
         upper_median = hist[len(hist) // 2]
         if upper_median > default_ceiling:
@@ -1107,6 +1245,8 @@ def get_learned_insights(db_path: Path | None = None) -> dict[str, Any]:
         turns_sum = 0
         cost_sum = 0.0
         saved_sum = 0.0
+        import pricing_and_cost as pc  # noqa: PLC0415 - lazy (hook startup cost)
+
         for r_model, r_turns, r_inp, r_cached, r_out in rows:
             turns_sum += int(r_turns or 0)
             c_usd, s_usd, _ = pc.estimate_turn_cost(
@@ -1253,6 +1393,9 @@ def record_and_check_tool_streak(
     if not conversation_id or not signature:
         return 1
     with _open_conn(db_path) as conn:
+        # Take the write lock before reading so parallel PreToolUse calls can't both read the same streak.
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT last_sig, streak FROM tool_call_streaks WHERE conversation_id = ?",
             (conversation_id,),
@@ -1351,6 +1494,8 @@ def _row_cost_and_savings(
     c = float(stored_cost or 0.0)
     s = float(stored_savings or 0.0)
     if c <= 0.0 and (inp > 0 or cached > 0 or out > 0):
+        import pricing_and_cost as pc  # noqa: PLC0415 - lazy (hook startup cost)
+
         c, s, _ = pc.estimate_turn_cost(model, inp, cached, out, _candidate_antigravity_homes)
     return c, s
 

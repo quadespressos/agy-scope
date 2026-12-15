@@ -13,9 +13,11 @@
   "avg_tps": null,
   "avg_ttft_s": null,
   "best_fork_point": null,
+  "blocked_planner_attempts": 0,
   "burn_anomaly_multiplier": 3.19,
   "burn_cost_per_hour": 1.271,
   "burn_tokens_per_min": 50594.4,
+  "cache_discard_count": 1,
   "cache_hit_pct": 88.6,
   "cache_miss_attribution": {
     "cause": "cold_start",
@@ -76,6 +78,7 @@
     "tool_output_ratio_pct": 84.7,
     "tool_output_tokens": 59274
   },
+  "context_window_inferred": false,
   "conversation_id": "golden-conv",
   "degraded": [],
   "durable_cache_ttl_s": 43200,
@@ -92,6 +95,14 @@
   "input_tokens": 8000,
   "inter_turn_gap_seconds": 75.0,
   "interrupted_subagent_resume_detected": false,
+  "latest_cache_discard": {
+    "cause": "prefix_mutation",
+    "cur_cached": 0,
+    "gap_s": 15.0,
+    "prev_cached": 56000,
+    "rebilled_tokens": 70000,
+    "turn": 8
+  },
   "latest_model_switch": {
     "cache_reset": false,
     "context_tokens": 70000,
@@ -127,8 +138,10 @@
     "workers": 0
   },
   "pricing_tier": "Gemini 4 Hydrogen",
+  "projected_2027_write_surcharge_usd": 0.0,
   "quota_reach_multiplier": 2.1,
   "react_error_streak": 4,
+  "rebilled_uncached_tokens": 70000,
   "recent_turns": [
     {
       "cache_hit_pct": 88.6,
@@ -396,12 +409,21 @@
     }
   ],
   "repeated_tool_streak": 1,
+  "search_grounding": {
+    "calls": 0,
+    "consecutive_429": 0,
+    "errors": 0,
+    "rate_limited_429": 0,
+    "status": "ok"
+  },
   "selected_model_ui": "",
   "server_cache_reset_suspected": false,
   "session_cache_hit_pct": 52.0,
   "session_cache_savings_usd": 0.1482,
+  "session_cache_write_surcharge_usd": 0.0,
   "session_cold_cache_penalty_usd": 0.063,
   "session_cost_usd": 0.135225,
+  "session_net_cache_savings_usd": 0.1482,
   "small_delta_advisory": "",
   "small_delta_rebill": false,
   "steps_since_user_turn": 12,

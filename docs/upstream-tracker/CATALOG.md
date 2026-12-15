@@ -1,14 +1,15 @@
 # Google Antigravity & Gemini Upstream Tracker Catalog
 
-_Last synced: `2026-12-10T21:34:38Z` via `python3 scripts/sync_upstream_docs.py`_
+_Last synced: `2026-12-14T16:16:45Z` via `python3 scripts/sync_upstream_docs.py`_
 
 This catalog indexes every official Google Antigravity doc, Gemini API / AI Studio doc, changelog, GitHub repository, engineering blog RSS feed, and engineer channel used to keep `agy-scope` up to date.
 
 ## Overview
 
-- **Antigravity docs indexed**: 177 (`https://antigravity.google/llms.txt`)
-- **Gemini API / AI Studio docs indexed**: 358 (`https://ai.google.dev/gemini-api/docs/llms.txt`)
+- **Antigravity docs indexed**: 179 (`https://antigravity.google/llms.txt`)
+- **Gemini API / AI Studio docs indexed**: 367 (`https://ai.google.dev/gemini-api/docs/llms.txt`)
 - **Antigravity changelog releases tracked**: 52 across 6 product surfaces
+- **Antigravity App releases API (`releases.json`)**: 20 releases tracked
 - **GitHub repositories tracked**: 6
 - **Engineering blog RSS feeds tracked**: 6 (100 relevant posts indexed)
 
@@ -16,12 +17,12 @@ This catalog indexes every official Google Antigravity doc, Gemini API / AI Stud
 
 | Repository | Surface | Latest Release | Latest Commit | Why Track for `agy-scope` |
 | --- | --- | --- | --- | --- |
-| [google-antigravity/antigravity-cli](https://github.com/google-antigravity/antigravity-cli) | Antigravity CLI | [1.5.28](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.28) (2026-12-10) | `65aa749fb1` (2026-12-10) Update CHANGELOG.md for 1.5.28 | CLI harness, slash commands, statusline, headless & ACP protocol changes |
+| [google-antigravity/antigravity-cli](https://github.com/google-antigravity/antigravity-cli) | Antigravity CLI | [1.5.30](https://github.com/google-antigravity/antigravity-cli/releases/tag/1.5.30) (2026-12-12) | `c41a9ac00a` (2026-12-12) Update CHANGELOG.md for 1.5.30 | CLI harness, slash commands, statusline, headless & ACP protocol changes |
 | [google-antigravity/antigravity-sdk-python](https://github.com/google-antigravity/antigravity-sdk-python) | Antigravity SDK | — | `97c5c53d07` (2026-11-18) No public description | Programmatic agent leasing, tool registration, and orchestration APIs |
-| [google-gemini/gemini-skills](https://github.com/google-gemini/gemini-skills) | Gemini Skills & Plugin | — | `a57b3f3be7` (2026-12-10) Merge pull request #108 from google-gemini/feat/gemini-trans | Official Google plugin/skill patterns, hooks, and subagent conventions |
-| [google-gemini/gemini-api-cli](https://github.com/google-gemini/gemini-api-cli) | Gemini API CLI | [v0.7.0](https://github.com/google-gemini/gemini-api-cli/releases/tag/v0.7.0) (2026-12-09) | `631d18257f` (2026-12-10) docs(skill): restore embedded gemini-api-cli SKILL.md after | Stateless Gemini CLI updates and Interactions API defaults |
-| [googleapis/python-genai](https://github.com/googleapis/python-genai) | Google GenAI Python SDK | [v3.9.0](https://github.com/googleapis/python-genai/releases/tag/v3.9.0) (2026-12-09) | `4ad3c0e30c` (2026-12-09) chore(main): release 3.9.0 (#3487) | Model IDs, Interactions API, context caching, and token usage schema |
-| [googleapis/js-genai](https://github.com/googleapis/js-genai) | Google GenAI JS/TS SDK | [v3.9.0](https://github.com/googleapis/js-genai/releases/tag/v3.9.0) (2026-12-09) | `1bf7b19a8f` (2026-12-09) chore(main): release 3.9.0 (#2269) | Model IDs, Live API, and Interactions API client updates |
+| [google-gemini/gemini-skills](https://github.com/google-gemini/gemini-skills) | Gemini Skills & Plugin | — | `e9035ea4a5` (2026-12-14) Merge pull request #110 from google-gemini/fix/596168247 | Official Google plugin/skill patterns, hooks, and subagent conventions |
+| [google-gemini/gemini-api-cli](https://github.com/google-gemini/gemini-api-cli) | Gemini API CLI | [v0.7.0](https://github.com/google-gemini/gemini-api-cli/releases/tag/v0.7.0) (2026-12-09) | `7e617922dd` (2026-12-10) feat: sync Speakeasy OpenAPI generator to v2.973.0 and regen | Stateless Gemini CLI updates and Interactions API defaults |
+| [googleapis/python-genai](https://github.com/googleapis/python-genai) | Google GenAI Python SDK | [v3.9.0](https://github.com/googleapis/python-genai/releases/tag/v3.9.0) (2026-12-09) | `ea7aaf659b` (2026-12-11) fix: validate URL path parameters in template formatting, Fi | Model IDs, Interactions API, context caching, and token usage schema |
+| [googleapis/js-genai](https://github.com/googleapis/js-genai) | Google GenAI JS/TS SDK | [v3.9.0](https://github.com/googleapis/js-genai/releases/tag/v3.9.0) (2026-12-09) | `a11cf4e586` (2026-12-11) fix: validate URL path parameters in template formatting, Fi | Model IDs, Live API, and Interactions API client updates |
 
 ## 2. Engineering Blogs & Engineer Watchlist
 
@@ -49,12 +50,12 @@ This catalog indexes every official Google Antigravity doc, Gemini API / AI Stud
 
 | Product | Version | Date | Priority | Headline | `agy-scope` Targets |
 | --- | --- | --- | --- | --- | --- |
+| Antigravity App | [v2.40.0](https://antigravity.google/releases?tab=hub&version=2.40.0) | December 11, 2026 | `CRITICAL` | Built-in browser tab mute toggle, scroll to top, and new partner plugins | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 | Antigravity App | [v2.39.0](https://antigravity.google/releases?tab=hub&version=2.39.0) | December 8, 2026 | `CRITICAL` | Conversation forking, personal Gemini API keys, redesigned sidebar, and consolidated permi | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 | Antigravity App | [v2.38.0](https://antigravity.google/releases?tab=hub&version=2.38.0) | December 3, 2026 | `CRITICAL` | Continuing automations, account privacy toggle, and context quota indicator | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
-| Antigravity App | [v2.37.0](https://antigravity.google/releases?tab=hub&version=2.37.0) | November 30, 2026 | `CRITICAL` | Model selector upgrade prompts and drag-in links and conversations | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
-| Antigravity CLI | [v1.5.16](https://antigravity.google/releases?tab=cli&version=1.5.16) | November 24, 2026 | `CRITICAL` | Live step checklist, \`-r\` resume alias, \`~/.agents/skills\` discovery, and Auto mode update | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
-| Antigravity CLI | [v1.5.15](https://antigravity.google/releases?tab=cli&version=1.5.15) | November 23, 2026 | `CRITICAL` | Auto-compaction threshold controls, Remote Control UI refinements, and ACP session fixes. | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
-| Antigravity CLI | [v1.5.14](https://antigravity.google/releases?tab=cli&version=1.5.14) | November 21, 2026 | `CRITICAL` | Live thinking stream, swarm board overview, remote plan mode, and Orchestrator model contr | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| Antigravity CLI | [v1.5.30](https://antigravity.google/releases?tab=cli&version=1.5.30) | December 12, 2026 | `CRITICAL` | Bundled Python fallback for MCP plugins, percentage context indicator, and security harden | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
+| Antigravity CLI | [v1.5.29](https://antigravity.google/releases?tab=cli&version=1.5.29) | December 11, 2026 | `CRITICAL` | \`/diff\` file-path filters, transcript prompt copy, inline \`\<agent-embed\>\` rendering, and s | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| Antigravity CLI | [v1.5.28](https://antigravity.google/releases?tab=cli&version=1.5.28) | December 10, 2026 | `CRITICAL` | \`agy login\` and \`agy logout\`, OSC 9;4 progress indicators, and opt-in \`Usage Indicators\` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 | IDE extensions | [v1.14.0](https://antigravity.google/docs/ide/extensions/vscode) | November 30, 2026 | `CRITICAL` | Download Logs for Support, chat link detection, Ctrl+Enter send option, subagent grouping, | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | IDE extensions | [v1.13.0](https://antigravity.google/docs/ide/extensions/vscode) | November 16, 2026 | `CRITICAL` | Keybinding scheme selector, standardized shortcuts, voice dictation, file attachments, and | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | IDE extensions | [v1.12.0](https://antigravity.google/docs/ide/extensions/vscode) | November 9, 2026 | `REFERENCE` | Background update checks, instant startup, remote sign-in port forwarding, and Windows rec | — |
@@ -64,33 +65,33 @@ This catalog indexes every official Google Antigravity doc, Gemini API / AI Stud
 | Antigravity IDE | [v2.10.0](https://antigravity.google/releases?tab=ide&version=2.10.0) | December 4, 2026 | `CRITICAL` | Download Logs for Support, chat link detection, Ctrl+Enter send option, subagent grouping, | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | Antigravity IDE | [v2.9.0](https://antigravity.google/releases?tab=ide&version=2.9.0) | November 25, 2026 | `CRITICAL` | Keybinding scheme selector, standardized shortcuts, voice dictation, file attachments, and | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | Antigravity IDE | [v2.8.0](https://antigravity.google/releases?tab=ide&version=2.8.0) | November 19, 2026 | `REFERENCE` | Background update checks, instant startup, remote sign-in port forwarding, and Windows rec | — |
+| Gemini API | [2026-12-11](https://ai.google.dev/gemini-api/docs/changelog#12-11-2026) | December 11, 2026 | `CRITICAL` | Upcoming Gemini 4 prompt caching updates and pricing changes (effective January 12, 2027) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | Gemini API | [2026-12-10](https://ai.google.dev/gemini-api/docs/changelog#12-10-2026) | December 10, 2026 | `CRITICAL` | Gemini Transcribe 1 (\`gemini-transcribe-1\`); Gemini Transcribe Live 1 (\`gemini-transcribe- | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | Gemini API | [2026-12-08](https://ai.google.dev/gemini-api/docs/changelog#12-08-2026) | December 8, 2026 | `CRITICAL` | Managed Agents Dashboard in Google AI Studio; Gemini Nano Banana 3 (\`gemini-nano-banana-3\` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
-| Gemini API | [2026-12-04](https://ai.google.dev/gemini-api/docs/changelog#12-04-2026) | December 4, 2026 | `CRITICAL` | Durable implicit caching (SSD) for Gemini 4 models | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 
 ## 4. Recent Relevant Engineering & Product Blog Posts
 
 | Date | Feed | Priority | Title | `agy-scope` Targets |
 | --- | --- | --- | --- | --- |
+| 2026-12-14 | Google AI Developers Forum | `CRITICAL` | [Custom QUOTA\_DATABASE\_URL Secret Not Propagating in Google AI Studio Build Preview](https://discuss.ai.google.dev/t/custom-quota-database-url-secret-not-propagating-in-google-ai-studio-build-preview/213956) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
+| 2026-12-14 | Google AI Developers Forum | `CRITICAL` | [\[BUG\] Antigravity 2.40.0: prompt cache discarded on Plan/Execute handoff and same-model turns, plus late compaction (~4.44M re-billed uncached tokens in 31 min)](https://discuss.ai.google.dev/t/bug-antigravity-2-40-0-prompt-cache-discarded-on-plan-execute-handoff-and-same-model-turns-plus-late-compaction-4-44m-re-billed-uncached-tokens-in-31-min/213936) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [\[macOS\] Antigravity repeatedly requests the same pending update, with ~1 GB of writes every hour until restart](https://discuss.ai.google.dev/t/macos-antigravity-repeatedly-requests-the-same-pending-update-with-1-gb-of-writes-every-hour-until-restart/213959) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Follow-up on Submitted ToS Appeal – Google AI Pro Account Still Suspended](https://discuss.ai.google.dev/t/follow-up-on-submitted-tos-appeal-google-ai-pro-account-still-suspended/213955) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Appeal Follow-up: Google Antigravity Access Disabled – Appeal Submitted 4 Days Ago](https://discuss.ai.google.dev/t/appeal-follow-up-google-antigravity-access-disabled-appeal-submitted-4-days-ago/213952) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Appeal for Google Antigravity ToS Suspension - Error ID: fa759c12-d3af-43c6-ad3b-bb46607f7dd5-2](https://discuss.ai.google.dev/t/appeal-for-google-antigravity-tos-suspension-error-id-fa759c12-d3af-43c6-ad3b-bb46607f7dd5-2/213945) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Follow-up on Submitted ToS Appeal – Google AI Pro Account Still Suspended (Error ID: b57e3db9-ff79-4a2c-96be-95d845203a94-1)](https://discuss.ai.google.dev/t/follow-up-on-submitted-tos-appeal-google-ai-pro-account-still-suspended-error-id-b57e3db9-ff79-4a2c-96be-95d845203a94-1/213943) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Brazil: "CPF and date of birth are required" blocks Gemini API billing setup (individual profile)](https://discuss.ai.google.dev/t/brazil-cpf-and-date-of-birth-are-required-blocks-gemini-api-billing-setup-individual-profile/213932) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [\[Backend Desync\] Antigravity blocks all messages with ToS error, but /appeal shows "access is active"](https://discuss.ai.google.dev/t/backend-desync-antigravity-blocks-all-messages-with-tos-error-but-appeal-shows-access-is-active/213929) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [\[Account Eligibility Loop\]US personal account (age & face verified, Web works) stuck on "Verify your account to continue" — PLAN\_SOURCE\_STATUS\_OK / 0 plans](https://discuss.ai.google.dev/t/account-eligibility-loop-us-personal-account-age-face-verified-web-works-stuck-on-verify-your-account-to-continue-plan-source-status-ok-0-plans/213928) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [03 UNSUPPORTED\_LOCATION (1008) — HK-associated account + verified HK residential egress, but backend reports "Detected location: CN"](https://discuss.ai.google.dev/t/03-unsupported-location-1008-hk-associated-account-verified-hk-residential-egress-but-backend-reports-detected-location-cn/213924) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Inquiry on Permanent Ban Status & Unanswered Appeal](https://discuss.ai.google.dev/t/inquiry-on-permanent-ban-status-unanswered-appeal/213923) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [\[Appeal Follow-up\] Google AI Pro Subscriber — Antigravity ToS Suspension Pending Over 7 Days](https://discuss.ai.google.dev/t/appeal-follow-up-google-ai-pro-subscriber-antigravity-tos-suspension-pending-over-7-days/213915) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Urgent Appeal: Second False-Positive Suspension on Antigravity – PhD Student Relying on It for Daily Research](https://discuss.ai.google.dev/t/urgent-appeal-second-false-positive-suspension-on-antigravity-phd-student-relying-on-it-for-daily-research/213912) | — |
+| 2026-12-14 | Google AI Developers Forum | `REFERENCE` | [Request for Manual Review – Antigravity Access Suspended Despite Prior Appeals (Google AI Pro)](https://discuss.ai.google.dev/t/request-for-manual-review-antigravity-access-suspended-despite-prior-appeals-google-ai-pro/213909) | — |
 | 2026-12-10 | Google Blog — AI | `CRITICAL` | [Search Live adds new visual responses for your voice conversations.](https://blog.google/products-and-platforms/products/search/search-live-visual-responses-gemini-4-live/) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
-| 2026-12-10 | Google AI Developers Forum | `CRITICAL` | [Gemini Enterprise pay-as-you-go plan is giving 429 RESOURCE\_EXHAUSTED (LLM\_OVERLOADED)](https://discuss.ai.google.dev/t/gemini-enterprise-pay-as-you-go-plan-is-giving-429-resource-exhausted-llm-overloaded/212153) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
-| 2026-12-10 | Google AI Developers Forum | `CRITICAL` | [Feature Request: Claimable / Bankable Quota Resets with an Expiration Date](https://discuss.ai.google.dev/t/feature-request-claimable-bankable-quota-resets-with-an-expiration-date/212144) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
-| 2026-12-10 | Google AI Developers Forum | `CRITICAL` | [Gemini Lineup Feedback & Feature Request](https://discuss.ai.google.dev/t/gemini-lineup-feedback-feature-request/212142) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
-| 2026-12-10 | Google AI Developers Forum | `CRITICAL` | [One-Click "Continue with Google" Authorization & User-Billed Quota for Third-Party Gemini API Apps](https://discuss.ai.google.dev/t/one-click-continue-with-google-authorization-user-billed-quota-for-third-party-gemini-api-apps/212139) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
-| 2026-12-10 | Google AI Developers Forum | `CRITICAL` | [Google AI Pro (5 TB) via Jio shows as "Google AI Pro · Trial" in Antigravity IDE — Paid Pro models locked](https://discuss.ai.google.dev/t/google-ai-pro-5-tb-via-jio-shows-as-google-ai-pro-trial-in-antigravity-ide-paid-pro-models-locked/212135) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
-| 2026-12-10 | Google AI Developers Forum | `CRITICAL` | [# \[Feature Request\] Habit-Driven Sparse Skill Activation & Lifecycle Hooks for Antigravity](https://discuss.ai.google.dev/t/feature-request-habit-driven-sparse-skill-activation-lifecycle-hooks-for-antigravity/212131) | `hooks.json`, `scripts/hook_runner.py` |
-| 2026-12-10 | Google Blog — Developers & Tools | `HIGH` | [Accurate, robust transcription for real-world audio](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-transcribe-1/) | `scripts/home_paths.py`, `scripts/storage_and_bloat.py` |
-| 2026-12-10 | Google AI Developers Forum | `HIGH` | [HTTP 403 Forbidden (ÜberProxy Error Code 69) — Antigravity routing external users to .sandbox.googleapis.com](https://discuss.ai.google.dev/t/http-403-forbidden-uberproxy-error-code-69-antigravity-routing-external-users-to-sandbox-googleapis-com/212146) | `scripts/home_paths.py`, `scripts/storage_and_bloat.py` |
-| 2026-12-10 | Google AI Developers Forum | `HIGH` | [Eligibility check failed on Antigravity CLI 1.5.28 despite active Google AI Pro (Türkiye)](https://discuss.ai.google.dev/t/eligibility-check-failed-on-antigravity-cli-1-5-28-despite-active-google-ai-pro-turkiye/212138) | `scripts/home_paths.py`, `scripts/storage_and_bloat.py` |
-| 2026-12-10 | Google AI Developers Forum | `HIGH` | [Account suspended for "Terms of Service violation" after a day of headless agy -p use. Can anyone see what I did wrong?](https://discuss.ai.google.dev/t/account-suspended-for-terms-of-service-violation-after-a-day-of-headless-agy-p-use-can-anyone-see-what-i-did-wrong/212134) | `scripts/home_paths.py`, `scripts/storage_and_bloat.py` |
-| 2026-12-10 | Google AI Developers Forum | `HIGH` | [Antigravity CLI 1.5.28 — Eligibility check failed despite successful Google account verification](https://discuss.ai.google.dev/t/antigravity-cli-1-5-28-eligibility-check-failed-despite-successful-google-account-verification/212132) | `scripts/home_paths.py`, `scripts/storage_and_bloat.py` |
-| 2026-12-10 | Google AI Developers Forum | `HIGH` | [\[Bug\] Antigravity ACP 1.5.2: Multi-select questions sent as session/request\_permission, so clients can only return one answer (please use elicitation/create)](https://discuss.ai.google.dev/t/bug-antigravity-acp-1-5-2-multi-select-questions-sent-as-session-request-permission-so-clients-can-only-return-one-answer-please-use-elicitation-create/212130) | `scripts/home_paths.py`, `scripts/storage_and_bloat.py` |
-| 2026-12-10 | Google AI Developers Forum | `REFERENCE` | [Google AI Pro Subscriber: Antigravity Suspended After Following Gemini's Official Setup Advice](https://discuss.ai.google.dev/t/google-ai-pro-subscriber-antigravity-suspended-after-following-geminis-official-setup-advice/212154) | — |
-| 2026-12-10 | Google AI Developers Forum | `REFERENCE` | [Subject: Persistent 403 UNSUPPORTED\_LOCATION (1008) despite being physically located in the United States](https://discuss.ai.google.dev/t/subject-persistent-403-unsupported-location-1008-despite-being-physically-located-in-the-united-states/212118) | — |
-| 2026-12-10 | Google AI Developers Forum | `REFERENCE` | [\[Backend Desync\] Appeal portal shows "Antigravity access is active", but both Web and Windows Desktop return ToS disabled error](https://discuss.ai.google.dev/t/backend-desync-appeal-portal-shows-antigravity-access-is-active-but-both-web-and-windows-desktop-return-tos-disabled-error/212113) | — |
-| 2026-12-10 | Google AI Developers Forum | `REFERENCE` | [HTTP 400 FAILED\_PRECONDITION ("User location is not supported") on new Google AI Ultra account after QR verification showed wrong location](https://discuss.ai.google.dev/t/http-400-failed-precondition-user-location-is-not-supported-on-new-google-ai-ultra-account-after-qr-verification-showed-wrong-location/212112) | — |
+| 2026-12-10 | Google Blog — Developers & Tools | `CRITICAL` | [Accurate, robust transcription for real-world audio](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-transcribe-1/) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
 | 2026-12-09 | Google Blog — AI | `CRITICAL` | [Try your Google AI Ultra plan in eligible coding agents](https://blog.google/innovation-and-ai/technology/developers-tools/google-ai-ultra-eligible-coding-agents/) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
-| 2026-12-08 | Google Antigravity Blog | `REFERENCE` | [Nano Banana 3 in Google Antigravity](https://antigravity.google/blog/nano-banana-3) | — |
+| 2026-12-08 | Google Antigravity Blog | `CRITICAL` | [Nano Banana 3 in Google Antigravity](https://antigravity.google/blog/nano-banana-3) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
 | 2026-12-08 | Google Blog — AI | `REFERENCE` | [See what worked in 2026 before you plan 2027, with Ask Advisor in Google Analytics.](https://blog.google/products/marketingplatform/analytics/end-of-year-analytics/) | — |
 | 2026-12-07 | Google Blog — AI | `REFERENCE` | [Join Google and Kaggle’s new AI Evaluation Intensive](https://blog.google/innovation-and-ai/technology/developers-tools/kaggle-ai-evaluation-intensive-course-january-2027/) | — |
 | 2026-12-03 | Google Blog — AI | `CRITICAL` | [Introducing mid-conversation instructions in the Gemini API](https://blog.google/innovation-and-ai/technology/developers-tools/gemini-api-mid-conversation-updates/) | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py` |
@@ -108,7 +109,7 @@ This catalog indexes every official Google Antigravity doc, Gemini API / AI Stud
 | 2026-11-23 | Google Blog — AI | `REFERENCE` | [A more tailored Google Search that’s uniquely yours](https://blog.google/products-and-platforms/products/search/google-search-personal-intelligence-apps/) | — |
 | 2026-11-23 | Google Blog — Developers & Tools | `REFERENCE` | [Introducing file slicing controls in the Gemini API](https://blog.google/innovation-and-ai/technology/developers-tools/file-slicing-controls/) | — |
 
-## 5. Google Antigravity Docs (llms.txt) (177 pages)
+## 5. Google Antigravity Docs (llms.txt) (179 pages)
 
 Source: https://antigravity.google/llms.txt
 
@@ -137,7 +138,7 @@ Source: https://antigravity.google/llms.txt
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
-| [Changelog](https://antigravity.google/docs/changelog/) | `REFERENCE` | — |
+| [Changelog](https://antigravity.google/docs/changelog/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 
 ### Products (4)
 
@@ -157,18 +158,18 @@ Source: https://antigravity.google/llms.txt
 | [Visual Studio](https://antigravity.google/docs/ide/extensions/visual-studio/) | `REFERENCE` | — |
 | [Eclipse](https://antigravity.google/docs/ide/extensions/eclipse/) | `REFERENCE` | — |
 | [IntelliJ-based IDEs](https://antigravity.google/docs/ide/extensions/jetbrains/) | `REFERENCE` | — |
-| [Android Studio](https://antigravity.google/docs/ide/extensions/android-studio/) | `REFERENCE` | — |
+| [Android Studio](https://antigravity.google/docs/ide/extensions/android-studio/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Zed](https://antigravity.google/docs/ide/extensions/zed/) | `REFERENCE` | — |
 | [Xcode](https://antigravity.google/docs/ide/extensions/xcode/) | `REFERENCE` | — |
-| [Other editors (ACP)](https://antigravity.google/docs/ide/extensions/acp/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Agent Client Protocol (ACP)](https://antigravity.google/docs/ide/extensions/acp/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Tab](https://antigravity.google/docs/ide/tab/) | `REFERENCE` | — |
 | [Side panel](https://antigravity.google/docs/ide/agent-side-panel/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Review changes in the editor](https://antigravity.google/docs/ide/review-changes-editor/) | `REFERENCE` | — |
-| [Browser recordings](https://antigravity.google/docs/ide/browser-recordings/) | `REFERENCE` | — |
+| [Browser recordings](https://antigravity.google/docs/ide/browser-recordings/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Overview](https://antigravity.google/docs/ide/browser/) | `REFERENCE` | — |
-| [Allowlist and denylist](https://antigravity.google/docs/ide/allowlist-denylist/) | `REFERENCE` | — |
-| [Chrome profile](https://antigravity.google/docs/ide/separate-chrome-profile/) | `REFERENCE` | — |
-| [Workflows](https://antigravity.google/docs/ide/workflows/) | `REFERENCE` | — |
+| [Allowlist and denylist](https://antigravity.google/docs/ide/allowlist-denylist/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
+| [Chrome profile](https://antigravity.google/docs/ide/separate-chrome-profile/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
+| [Workflows](https://antigravity.google/docs/ide/workflows/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 
 ### Use cases (7)
 
@@ -182,13 +183,15 @@ Source: https://antigravity.google/llms.txt
 | [Product Management](https://antigravity.google/use-cases/product-management/) | `REFERENCE` | — |
 | [Business Operations](https://antigravity.google/use-cases/business-operations/) | `REFERENCE` | — |
 
-### Machine-readable APIs (6)
+### Machine-readable APIs (8)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
+| [Docs-only LLMs index](https://antigravity.google/docs/llms.txt) | `REFERENCE` | — |
 | [Learning index](https://antigravity.google/api/learning-index.json) | `REFERENCE` | — |
 | [Releases](https://antigravity.google/api/releases.json) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Localized docs index](https://antigravity.google/api/i18n/de/docs-index.json) | `REFERENCE` | — |
+| [Marketplace catalog](https://antigravity.google/api/marketplace) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Blog RSS feed](https://antigravity.google/blog/rss.xml) | `REFERENCE` | — |
 | [Doc Markdown](https://antigravity.google/docs/getting-started.md) | `REFERENCE` | — |
 | [API catalog](https://antigravity.google/.well-known/api-catalog) | `REFERENCE` | — |
@@ -197,86 +200,86 @@ Source: https://antigravity.google/llms.txt
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
-| [Choose your Antigravity](https://antigravity.google/docs/overview/) | `REFERENCE` | — |
-| [Get started](https://antigravity.google/docs/getting-started/) | `REFERENCE` | — |
-| [Authenticate](https://antigravity.google/docs/install/) | `REFERENCE` | — |
+| [Choose your Antigravity](https://antigravity.google/docs/overview/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Get started](https://antigravity.google/docs/getting-started/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Authenticate](https://antigravity.google/docs/install/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Choose a model](https://antigravity.google/docs/models/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
-| [Build with Google](https://antigravity.google/docs/build-with-google/) | `REFERENCE` | — |
-| [Commands and keyboard shortcuts cheat sheet](https://antigravity.google/docs/cheatsheet/) | `REFERENCE` | — |
+| [Build with Google](https://antigravity.google/docs/build-with-google/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Commands and keyboard shortcuts cheat sheet](https://antigravity.google/docs/cheatsheet/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 
 ### Documentation / Antigravity App (51)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
-| [Feature overview](https://antigravity.google/docs/features/) | `REFERENCE` | — |
-| [Mentions and quoting](https://antigravity.google/docs/at-mentions/) | `REFERENCE` | — |
-| [Voice mode](https://antigravity.google/docs/voice-mode/) | `REFERENCE` | — |
-| [Browser use](https://antigravity.google/docs/browser/) | `REFERENCE` | — |
+| [Feature overview](https://antigravity.google/docs/features/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Mentions and quoting](https://antigravity.google/docs/at-mentions/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
+| [Voice mode](https://antigravity.google/docs/voice-mode/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Browser use](https://antigravity.google/docs/browser/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Projects](https://antigravity.google/docs/projects/) | `REFERENCE` | — |
-| [Fork conversations](https://antigravity.google/docs/fork/) | `REFERENCE` | — |
-| [Search and command palette](https://antigravity.google/docs/search/) | `REFERENCE` | — |
+| [Fork conversations](https://antigravity.google/docs/fork/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Search and command palette](https://antigravity.google/docs/search/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Side panel and Overview panel](https://antigravity.google/docs/side-panel/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Remote Agents](https://antigravity.google/docs/remote-agents/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
-| [Remote Control](https://antigravity.google/docs/remote-control/) | `REFERENCE` | — |
+| [Remote Control](https://antigravity.google/docs/remote-control/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Connect over SSH](https://antigravity.google/docs/ssh/) | `REFERENCE` | — |
-| [Settings](https://antigravity.google/docs/settings/) | `REFERENCE` | — |
-| [Agent settings](https://antigravity.google/docs/agent-settings/) | `REFERENCE` | — |
+| [Settings](https://antigravity.google/docs/settings/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Agent settings](https://antigravity.google/docs/agent-settings/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Artifact review](https://antigravity.google/docs/artifact-review/) | `REFERENCE` | — |
-| [Customization discovery](https://antigravity.google/docs/customization-discovery/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Customization discovery](https://antigravity.google/docs/customization-discovery/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 | [MCP](https://antigravity.google/docs/mcp/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [MCP Apps](https://antigravity.google/docs/mcp-apps/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Agent skills](https://antigravity.google/docs/skills/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Rules](https://antigravity.google/docs/rules/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Slash commands overview](https://antigravity.google/docs/slash-commands/) | `REFERENCE` | — |
-| [Marketplace](https://antigravity.google/docs/marketplace/) | `REFERENCE` | — |
-| [Plugins](https://antigravity.google/docs/plugins/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| [Slash commands overview](https://antigravity.google/docs/slash-commands/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Marketplace](https://antigravity.google/docs/marketplace/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| [Plugins](https://antigravity.google/docs/plugins/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 | [Hooks](https://antigravity.google/docs/hooks/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py` |
 | [Sidecars](https://antigravity.google/docs/sidecars/) | `REFERENCE` | — |
-| [Permissions](https://antigravity.google/docs/permissions/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Permissions](https://antigravity.google/docs/permissions/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Terminal sandbox](https://antigravity.google/docs/sandbox/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Review changes](https://antigravity.google/docs/review-changes/) | `REFERENCE` | — |
+| [Review changes](https://antigravity.google/docs/review-changes/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Jupyter notebooks](https://antigravity.google/docs/jupyter-notebooks/) | `REFERENCE` | — |
-| [Custom subagents](https://antigravity.google/docs/subagents/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
-| [Customizations command (/agy-customizations)](https://antigravity.google/docs/commands/agy-customizations/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Antigravity guide command (/antigravity-guide)](https://antigravity.google/docs/commands/antigravity-guide/) | `REFERENCE` | — |
+| [Custom subagents](https://antigravity.google/docs/subagents/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
+| [Customizations command (/agy-customizations)](https://antigravity.google/docs/commands/agy-customizations/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
+| [Antigravity guide command (/antigravity-guide)](https://antigravity.google/docs/commands/antigravity-guide/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Automation command (/automation)](https://antigravity.google/docs/commands/automation/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Boost deep reasoning (/boost)](https://antigravity.google/docs/boost/) | `REFERENCE` | — |
-| [Browser command (/browser)](https://antigravity.google/docs/commands/browser/) | `REFERENCE` | — |
-| [Side question command (/btw)](https://antigravity.google/docs/commands/btw/) | `REFERENCE` | — |
+| [Browser command (/browser)](https://antigravity.google/docs/commands/browser/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
+| [Side question command (/btw)](https://antigravity.google/docs/commands/btw/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Compact command (/compact)](https://antigravity.google/docs/commands/compact/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Generative UI command (/generative\_ui)](https://antigravity.google/docs/commands/generative-ui/) | `REFERENCE` | — |
-| [Goal command (/goal)](https://antigravity.google/docs/commands/goal/) | `REFERENCE` | — |
-| [Grill me command (/grill-me)](https://antigravity.google/docs/commands/grill-me/) | `REFERENCE` | — |
-| [Learn command (/learn)](https://antigravity.google/docs/commands/learn/) | `REFERENCE` | — |
+| [Goal command (/goal)](https://antigravity.google/docs/commands/goal/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Grill me command (/grill-me)](https://antigravity.google/docs/commands/grill-me/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Learn command (/learn)](https://antigravity.google/docs/commands/learn/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [MCP Apps development command (/mcp-app-development)](https://antigravity.google/docs/commands/mcp-app-development/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Plan (/plan)](https://antigravity.google/docs/plan/) | `REFERENCE` | — |
 | [Dynamic Workflows (/run-workflow)](https://antigravity.google/docs/dynamic-workflows/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Schedule command (/schedule)](https://antigravity.google/docs/commands/schedule/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Swarm (/swarm)](https://antigravity.google/docs/swarm/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Teamwork agent teams (/teamwork)](https://antigravity.google/docs/teamwork/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
-| [Artifacts](https://antigravity.google/docs/artifacts/) | `REFERENCE` | — |
+| [Artifacts](https://antigravity.google/docs/artifacts/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Plan](https://antigravity.google/docs/implementation-plan/) | `REFERENCE` | — |
 | [Walkthrough](https://antigravity.google/docs/walkthrough/) | `REFERENCE` | — |
-| [Screenshots](https://antigravity.google/docs/screenshots/) | `REFERENCE` | — |
-| [Build plugins](https://antigravity.google/docs/build-plugins/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| [Screenshots](https://antigravity.google/docs/screenshots/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
+| [Build plugins](https://antigravity.google/docs/build-plugins/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 
 ### Documentation / Antigravity CLI (28)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
 | [CLI settings and tips](https://antigravity.google/docs/cli/using/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Migration](https://antigravity.google/docs/cli/gcli-migration/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Migration](https://antigravity.google/docs/cli/gcli-migration/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Prompting and interaction](https://antigravity.google/docs/cli/prompting/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Headless mode](https://antigravity.google/docs/cli/headless/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Agent Client Protocol (ACP)](https://antigravity.google/docs/cli/acp/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [ACP server (agy acp)](https://antigravity.google/docs/cli/acp/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Reviewing artifacts](https://antigravity.google/docs/cli/artifacts/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Managing conversations](https://antigravity.google/docs/cli/conversations/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Managing conversations](https://antigravity.google/docs/cli/conversations/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Choose an execution mode](https://antigravity.google/docs/cli/modes/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Vim editor mode](https://antigravity.google/docs/cli/vim-editor-mode/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [CLI AI credits](https://antigravity.google/docs/cli/credits/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Status line customization](https://antigravity.google/docs/cli/statusline/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Terminal title customization](https://antigravity.google/docs/cli/title/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Agents command (/agents)](https://antigravity.google/docs/cli/commands/agents/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Agents command (/agents)](https://antigravity.google/docs/cli/commands/agents/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Changelog command (/changelog)](https://antigravity.google/docs/cli/commands/changelog/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Code search command (/codesearch)](https://antigravity.google/docs/cli/commands/codesearch/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Context command (/context)](https://antigravity.google/docs/cli/commands/context/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
@@ -287,7 +290,7 @@ Source: https://antigravity.google/llms.txt
 | [Resume command (/resume)](https://antigravity.google/docs/cli/commands/resume/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Status line command (/statusline)](https://antigravity.google/docs/cli/commands/statusline/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Window title command (/title)](https://antigravity.google/docs/cli/commands/title/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Model quotas (/usage)](https://antigravity.google/docs/cli/commands/usage/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Model quotas (/usage)](https://antigravity.google/docs/cli/commands/usage/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Voice mode and dictation (/voice)](https://antigravity.google/docs/cli/commands/voice/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [CLI best practices](https://antigravity.google/docs/cli/best-practices/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [CLI troubleshooting](https://antigravity.google/docs/cli/troubleshooting/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
@@ -297,31 +300,31 @@ Source: https://antigravity.google/llms.txt
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
-| [Learn overview](https://antigravity.google/docs/learn/) | `REFERENCE` | — |
+| [Learn overview](https://antigravity.google/docs/learn/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Prompting and instructions](https://antigravity.google/docs/learn/prompting/) | `REFERENCE` | — |
 | [Context windows and tokens](https://antigravity.google/docs/learn/context-and-tokens/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
-| [How AI agents work](https://antigravity.google/docs/learn/how-agents-work/) | `REFERENCE` | — |
-| [Verification and guardrails](https://antigravity.google/docs/learn/verification-and-guardrails/) | `REFERENCE` | — |
-| [Choosing a surface](https://antigravity.google/docs/learn/choosing-a-surface/) | `REFERENCE` | — |
-| [Extending Antigravity](https://antigravity.google/docs/learn/extending-antigravity/) | `REFERENCE` | — |
-| [Choosing an agent pattern](https://antigravity.google/docs/learn/choosing-an-agent-pattern/) | `REFERENCE` | — |
-| [Working remotely](https://antigravity.google/docs/learn/working-remotely/) | `REFERENCE` | — |
-| [Permissions and unattended runs](https://antigravity.google/docs/learn/permissions-and-unattended-runs/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Build a playable 3D browser world](https://antigravity.google/docs/learn/build-3d-browser-world/) | `REFERENCE` | — |
+| [How AI agents work](https://antigravity.google/docs/learn/how-agents-work/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
+| [Verification and guardrails](https://antigravity.google/docs/learn/verification-and-guardrails/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `scripts/home_paths.py` |
+| [Choosing a surface](https://antigravity.google/docs/learn/choosing-a-surface/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Extending Antigravity](https://antigravity.google/docs/learn/extending-antigravity/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| [Choosing an agent pattern](https://antigravity.google/docs/learn/choosing-an-agent-pattern/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
+| [Working remotely](https://antigravity.google/docs/learn/working-remotely/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
+| [Permissions and unattended runs](https://antigravity.google/docs/learn/permissions-and-unattended-runs/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
+| [Build a playable 3D browser world](https://antigravity.google/docs/learn/build-3d-browser-world/) | `HIGH` | `scripts/subagent_ledger.py`, `scripts/fanout_detectors.py`, `scripts/worker_health.py` |
 | [Build a live bouncing-ball odds game](https://antigravity.google/docs/learn/build-live-bouncing-ball-odds-game/) | `REFERENCE` | — |
-| [Build a 3D pop-out poster studio](https://antigravity.google/docs/learn/build-3d-pop-out-poster-studio/) | `REFERENCE` | — |
+| [Build a 3D pop-out poster studio](https://antigravity.google/docs/learn/build-3d-pop-out-poster-studio/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 
 ### Documentation / Antigravity SDK (18)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
-| [Antigravity SDK overview](https://antigravity.google/docs/sdk/overview/) | `REFERENCE` | — |
+| [Antigravity SDK overview](https://antigravity.google/docs/sdk/overview/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Quickstart](https://antigravity.google/docs/sdk/quickstart/) | `REFERENCE` | — |
 | [Authentication](https://antigravity.google/docs/sdk/authentication/) | `REFERENCE` | — |
 | [Models and configuration](https://antigravity.google/docs/sdk/models/) | `REFERENCE` | — |
-| [Local models](https://antigravity.google/docs/sdk/local-models/) | `REFERENCE` | — |
+| [Local models](https://antigravity.google/docs/sdk/local-models/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Personas and instructions](https://antigravity.google/docs/sdk/personas/) | `REFERENCE` | — |
-| [Streaming and multimodal](https://antigravity.google/docs/sdk/streaming/) | `REFERENCE` | — |
+| [Streaming and multimodal](https://antigravity.google/docs/sdk/streaming/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Structured output](https://antigravity.google/docs/sdk/structured-output/) | `REFERENCE` | — |
 | [Sessions and context](https://antigravity.google/docs/sdk/sessions/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Tools and skills](https://antigravity.google/docs/sdk/tools/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
@@ -330,17 +333,17 @@ Source: https://antigravity.google/llms.txt
 | [Workflows](https://antigravity.google/docs/sdk/workflows/) | `REFERENCE` | — |
 | [Lifecycle hooks and triggers](https://antigravity.google/docs/sdk/lifecycle/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py` |
 | [Policies and sandboxing](https://antigravity.google/docs/sdk/policies/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Observability, evals, and errors](https://antigravity.google/docs/sdk/observability/) | `REFERENCE` | — |
-| [API reference](https://antigravity.google/docs/sdk/reference/) | `REFERENCE` | — |
-| [Examples](https://antigravity.google/docs/sdk/examples/) | `REFERENCE` | — |
+| [Observability, evals, and errors](https://antigravity.google/docs/sdk/observability/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
+| [API reference](https://antigravity.google/docs/sdk/reference/) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py` |
+| [Examples](https://antigravity.google/docs/sdk/examples/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 
 ### Documentation / Migration (5)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
-| [Migrate from Claude Code](https://antigravity.google/docs/migration/claude-code/) | `REFERENCE` | — |
-| [Migrate from Codex](https://antigravity.google/docs/migration/codex/) | `REFERENCE` | — |
-| [Migrate from Cursor](https://antigravity.google/docs/migration/cursor/) | `REFERENCE` | — |
+| [Migrate from Claude Code](https://antigravity.google/docs/migration/claude-code/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| [Migrate from Codex](https://antigravity.google/docs/migration/codex/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
+| [Migrate from Cursor](https://antigravity.google/docs/migration/cursor/) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [Firebase Studio migration](https://antigravity.google/docs/firebase-studio-migration/) | `REFERENCE` | — |
 | [Workflows to skills migration](https://antigravity.google/docs/migration/workflows-to-skills/) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 
@@ -360,7 +363,7 @@ Source: https://antigravity.google/llms.txt
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
-| [Pay as you go](https://antigravity.google/docs/pay-as-you-go/) | `REFERENCE` | — |
+| [Pay as you go](https://antigravity.google/docs/pay-as-you-go/) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 
 ### Documentation / Plans (1)
 
@@ -375,7 +378,7 @@ Source: https://antigravity.google/llms.txt
 | [FAQ](https://antigravity.google/docs/faq/) | `REFERENCE` | — |
 
 
-## 6. Gemini API & AI Studio Docs (llms.txt) (358 pages)
+## 6. Gemini API & AI Studio Docs (llms.txt) (367 pages)
 
 Source: https://ai.google.dev/gemini-api/docs/llms.txt
 
@@ -385,7 +388,7 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | --- | --- | --- |
 | [Coding agent setup](https://aistudio.google.com/docs/coding-agents.md) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 | [API CLI](https://aistudio.google.com/docs/cli.md) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
-| [Overview](https://aistudio.google.com/docs.md) | `REFERENCE` | — |
+| [Overview](https://aistudio.google.com/docs.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Get started](https://aistudio.google.com/docs/get-started.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [API keys](https://aistudio.google.com/docs/api-key.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Pricing](https://aistudio.google.com/docs/pricing.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
@@ -398,7 +401,7 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [Gemini API plugin](https://github.com/google-gemini/gemini-skills) | `CRITICAL` | `hooks.json`, `scripts/hook_runner.py`, `plugin.json` |
 | [Gemini Docs MCP server](https://gemini-api-docs-mcp.dev) | `CRITICAL` | `plugin.json`, `mcp_config.json`, `scripts/mcp_server.py` |
 
-### Models (99)
+### Models (101)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
@@ -415,6 +418,8 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [What's new in Gemini 3.5](https://aistudio.google.com/docs/whats-new-gemini-3.5.md) | `REFERENCE` | — |
 | [Gemini 4 Live](https://aistudio.google.com/docs/models/gemini-4-live.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Gemini 4 Live Translate](https://aistudio.google.com/docs/models/gemini-4-live-translate.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
+| [Gemini Transcribe 1](https://aistudio.google.com/docs/models/gemini-transcribe-1.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
+| [Gemini Transcribe Live 1](https://aistudio.google.com/docs/models/gemini-transcribe-live-1.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Gemini 4 Neon specs](https://aistudio.google.com/docs/models/gemini-4-neon.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Gemini 4 Hydrogen specs](https://aistudio.google.com/docs/models/gemini-4-hydrogen.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Gemini 4 Carbon specs](https://aistudio.google.com/docs/models/gemini-4-carbon.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
@@ -478,14 +483,14 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [Lyria 3 Clip preview](https://aistudio.google.com/docs/models/lyria-3-clip-preview.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Lyria 3 Pro preview](https://aistudio.google.com/docs/models/lyria-3-pro-preview.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Decisions](https://aistudio.google.com/docs/decisions-api.md) | `REFERENCE` | — |
-| [Nano Banana](https://aistudio.google.com/docs/image-generation.md) | `REFERENCE` | — |
+| [Nano Banana](https://aistudio.google.com/docs/image-generation.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Live](https://aistudio.google.com/docs/live-api.md) | `REFERENCE` | — |
-| [Live translate](https://aistudio.google.com/docs/live-api/live-translate.md) | `REFERENCE` | — |
+| [Live translate](https://aistudio.google.com/docs/live-api/live-translate.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Text-to-speech — Overview](https://aistudio.google.com/docs/speech-generation.md) | `REFERENCE` | — |
 | [Text-to-speech — Voice design](https://aistudio.google.com/docs/voice-design.md) | `REFERENCE` | — |
 | [Text-to-speech — Voice replication](https://aistudio.google.com/docs/voice-replication.md) | `REFERENCE` | — |
 | [Text-to-speech — Voice remixing](https://aistudio.google.com/docs/voice-remixing.md) | `REFERENCE` | — |
-| [Transcribe](https://aistudio.google.com/docs/transcribe.md) | `REFERENCE` | — |
+| [Transcribe](https://aistudio.google.com/docs/transcribe.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Embeddings](https://aistudio.google.com/docs/embeddings.md) | `REFERENCE` | — |
 | [Lyria 3.5 — Lyria 3.5 & Lyria Clip](https://aistudio.google.com/docs/music-generation.md) | `REFERENCE` | — |
 | [Lyria 3.5 — Lyria RealTime](https://aistudio.google.com/docs/realtime-music-generation.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
@@ -500,7 +505,7 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [Robotics — With streaming](https://aistudio.google.com/docs/robotics-streaming.md) | `REFERENCE` | — |
 | [Robotics — Video understanding](https://aistudio.google.com/docs/robotics-video-progress.md) | `REFERENCE` | — |
 | [Veo](https://aistudio.google.com/docs/veo.md) | `REFERENCE` | — |
-| [Imagen](https://aistudio.google.com/docs/imagen.md) | `REFERENCE` | — |
+| [Imagen](https://aistudio.google.com/docs/imagen.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 
 ### Core capabilities (12)
 
@@ -554,7 +559,7 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [Get started — Using WebSockets](https://aistudio.google.com/docs/live-api/get-started-websocket.md) | `REFERENCE` | — |
 | [Capabilities](https://aistudio.google.com/docs/live-api/capabilities.md) | `REFERENCE` | — |
 | [Thinking](https://aistudio.google.com/docs/live-api/thinking.md) | `REFERENCE` | — |
-| [Live transcription](https://aistudio.google.com/docs/live-api/live-transcribe.md) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Live transcription](https://aistudio.google.com/docs/live-api/live-transcribe.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Tool use](https://aistudio.google.com/docs/live-api/tools.md) | `REFERENCE` | — |
 | [Session management](https://aistudio.google.com/docs/live-api/session-management.md) | `REFERENCE` | — |
 | [Ephemeral tokens](https://aistudio.google.com/docs/live-api/ephemeral-tokens.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
@@ -595,7 +600,7 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [Frameworks — Vercel AI SDK](https://aistudio.google.com/docs/vercel-ai-sdk-example.md) | `REFERENCE` | — |
 | [Frameworks — Temporal](https://aistudio.google.com/docs/temporal-example.md) | `REFERENCE` | — |
 
-### Google AI Studio (13)
+### Google AI Studio (14)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
@@ -609,6 +614,7 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [Build apps — Custom domains](https://aistudio.google.com/docs/aistudio-custom-domains.md) | `REFERENCE` | — |
 | [Plans and access — Google AI plans](https://aistudio.google.com/docs/google-ai-plans.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Plans and access — Google AI Ultra in coding agents](https://aistudio.google.com/docs/google-ai-plan-in-other-apps.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
+| [Plans and access — Connect with Gemini interest form](https://aistudio.google.com/docs/google-ai-ultra-coding-app-interest.md) | `REFERENCE` | — |
 | [Plans and access — Google Workspace access](https://aistudio.google.com/docs/workspace.md) | `REFERENCE` | — |
 | [Troubleshoot AI Studio](https://aistudio.google.com/docs/troubleshoot-ai-studio.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Try out LearnLM](https://aistudio.google.com/docs/learnlm.md) | `REFERENCE` | — |
@@ -681,14 +687,20 @@ Source: https://ai.google.dev/gemini-api/docs/llms.txt
 | [Live Music API — Overview](https://aistudio.google.com/api-reference/live-music.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 | [Live Music API — Starting a Live Music session](https://aistudio.google.com/api-reference/live-music/bidi-generate-music.md) | `CRITICAL` | `scripts/pricing_and_cost.py`, `scripts/quota_collector.py`, `scripts/transcript_metrics.py` |
 
-### API reference — Agent APIs (42)
+### API reference — Agent APIs (48)
 
 | Page | Priority | `agy-scope` Targets |
 | --- | --- | --- |
 | [Agents — Overview](https://aistudio.google.com/api-reference/agents.md) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
 | [Agents — create](https://aistudio.google.com/api-reference/agents/create-agent.md) | `REFERENCE` | — |
+| [Agents — createAgentTemplate](https://aistudio.google.com/api-reference/agents/create-agent-template.md) | `REFERENCE` | — |
 | [Agents — list](https://aistudio.google.com/api-reference/agents/list-agents.md) | `HIGH` | `scripts/home_paths.py`, `scripts/storage_and_bloat.py`, `scripts/doctor.py` |
+| [Agents — listAgentTemplates](https://aistudio.google.com/api-reference/agents/list-agent-templates.md) | `REFERENCE` | — |
+| [Agents — getAgentTemplate](https://aistudio.google.com/api-reference/agents/get-agent-template.md) | `REFERENCE` | — |
 | [Agents — get](https://aistudio.google.com/api-reference/agents/get-agent.md) | `REFERENCE` | — |
+| [Agents — updateAgentTemplate](https://aistudio.google.com/api-reference/agents/update-agent-template.md) | `REFERENCE` | — |
+| [Agents — update](https://aistudio.google.com/api-reference/agents/update-agent.md) | `REFERENCE` | — |
+| [Agents — deleteAgentTemplate](https://aistudio.google.com/api-reference/agents/delete-agent-template.md) | `REFERENCE` | — |
 | [Agents — delete](https://aistudio.google.com/api-reference/agents/delete-agent.md) | `REFERENCE` | — |
 | [Environments — Overview](https://aistudio.google.com/api-reference/environments.md) | `REFERENCE` | — |
 | [Environments — create](https://aistudio.google.com/api-reference/environments/create-environment.md) | `REFERENCE` | — |

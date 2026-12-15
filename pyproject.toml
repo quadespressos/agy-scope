@@ -11,7 +11,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-scope"
-version = "0.2.0"
+version = "0.3.0"
 description = "Live context window, KV prompt-cache TTL, and quota/cost profiler for Google Antigravity."
 readme = "README.md"
 requires-python = ">=3.10"

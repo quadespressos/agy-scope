@@ -122,6 +122,28 @@ def _plugin_meta() -> tuple[str, str]:
     return version, repo
 
 
+# GitHub rejects/truncates very long new-issue URLs (~8 KB). Percent-encoding can triple the size of
+# JSON/markdown, so the budget is enforced on the *encoded* query, not on the raw markdown length.
+_MAX_ISSUE_QUERY_CHARS = 6000
+_TRUNC_NOTE = "\n\n...(truncated; paste full diagnostics if needed)"
+
+
+def _issue_url(repo: str, title: str, markdown: str, max_query: int = _MAX_ISSUE_QUERY_CHARS) -> str:
+    def _query(body: str) -> str:
+        return urlencode({"title": title, "body": body})
+
+    if len(_query(markdown)) <= max_query:
+        return f"{repo}/issues/new?" + _query(markdown)
+    lo, hi = 0, len(markdown)
+    while lo < hi:  # longest prefix whose encoded query (plus the note) fits
+        mid = (lo + hi + 1) // 2
+        if len(_query(markdown[:mid] + _TRUNC_NOTE)) <= max_query:
+            lo = mid
+        else:
+            hi = mid - 1
+    return f"{repo}/issues/new?" + _query(markdown[:lo] + _TRUNC_NOTE)
+
+
 def build_diagnostic_bundle(
     metrics: dict[str, Any] | None = None,
     *,
@@ -192,12 +214,12 @@ def build_diagnostic_bundle(
 
     markdown = "\n".join(lines)
     title_prefix = "[Bug]" if recent_errors or m.get("degraded") else "[Feedback]"
-    first_line = user_note.strip().splitlines()[0][:60] if user_note.strip() else "AGY Scope diagnostics & feedback"
+    # The title is part of the public issue URL too, so it must be scrubbed like the body.
+    first_line = (
+        scrub_paths(user_note.strip().splitlines()[0])[:60] if user_note.strip() else "AGY Scope diagnostics & feedback"
+    )
     issue_title = f"{title_prefix} {first_line}"
-
-    # Keep GET query under ~3,600 chars so GitHub URLs never truncate/fail
-    issue_body = markdown if len(markdown) <= 3200 else (markdown[:3150] + "\n\n...(truncated; paste full diagnostics if needed)")
-    issue_url = f"{repo}/issues/new?" + urlencode({"title": issue_title, "body": issue_body})
+    issue_url = _issue_url(repo, issue_title, markdown)
 
     return {
         "version": version,

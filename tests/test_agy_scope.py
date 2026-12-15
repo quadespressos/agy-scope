@@ -557,7 +557,7 @@ class TestAgyScope(unittest.TestCase):
                     {
                         "type": "PLANNER_RESPONSE",
                         "created_at": "2026-12-02T10:05:00Z",
-                        "model": "claude-sonnet-5-5-medium",
+                        "model": "gemini-3-flash",
                         "input_tokens": 10000,
                         "cache_read_tokens": 300000,
                         "output_tokens": 400,
@@ -3084,6 +3084,85 @@ class TestAgyScope(unittest.TestCase):
                 p4 = mcp_server._build_dashboard_payload({"transcript_path": str(tp), "etag": p3["etag"]})
                 self.assertFalse(p4.get("unchanged"))
                 self.assertNotEqual(p4["etag"], p3["etag"])
+
+    def test_weekly_quota_pools_summary_and_ui_bands(self) -> None:
+        import quota_collector as qc
+        import telemetry_learner as tl
+        from datetime import datetime, timezone
+
+        ref_ms = datetime(2026, 12, 13, 16, 0, 0, tzinfo=timezone.utc).timestamp() * 1000.0
+        snapshots = [
+            # Older than 7d — must be excluded
+            {
+                "capturedAt": "2026-12-01T10:00:00Z",
+                "pools": [{"poolName": "Gemini 4", "remainingFraction": 0.5, "resetTimeIso": "2026-12-01T15:00:00Z"}],
+            },
+            # Window 1: drops from 1.0 -> 0.4 (60% used)
+            {
+                "capturedAt": "2026-12-10T10:00:00Z",
+                "pools": [
+                    {"poolName": "Gemini 4", "remainingFraction": 1.0, "resetTimeIso": "2026-12-10T15:00:00Z"},
+                    {"poolName": "Claude", "remainingFraction": 1.0, "resetTimeIso": "2026-12-10T15:00:00Z"},
+                ],
+            },
+            {
+                "capturedAt": "2026-12-10T12:00:00Z",
+                "pools": [
+                    {"poolName": "Gemini 4", "remainingFraction": 0.4, "resetTimeIso": "2026-12-10T15:00:00Z"},
+                    {"poolName": "Claude", "remainingFraction": 0.85, "resetTimeIso": "2026-12-10T15:00:00Z"},
+                ],
+            },
+            # Window 2: new resetTimeIso starts at 0.75 (25% already used) -> drops to 0.5 (another 25% used)
+            {
+                "capturedAt": "2026-12-12T10:00:00Z",
+                "pools": [
+                    {"poolName": "Gemini 4", "remainingFraction": 0.75, "resetTimeIso": "2026-12-12T15:00:00Z"},
+                    {"poolName": "Claude", "remainingFraction": 1.0, "resetTimeIso": "2026-12-12T15:00:00Z"},
+                ],
+            },
+            {
+                "capturedAt": "2026-12-12T11:00:00Z",
+                "pools": [
+                    {"poolName": "Gemini 4", "remainingFraction": 0.5, "resetTimeIso": "2026-12-12T15:00:00Z"},
+                    {"poolName": "Claude", "remainingFraction": 1.0, "resetTimeIso": "2026-12-12T15:00:00Z"},
+                ],
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "stats.db"
+            with tl._open_conn(db_path) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO turn_telemetry (
+                        conversation_id, model, total_context_tokens, input_tokens,
+                        cache_read_tokens, cache_hit_pct, is_cache_miss, output_tokens,
+                        weighted_burn_tokens, cost_usd, cache_savings_usd
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    ("c1", "gemini-4-hydrogen-medium", 50000, 1000, 49000, 98.0, 0, 500, 2_500_000, 1.25, 0.5),
+                )
+                conn.commit()
+            summary = qc.compute_weekly_quota_summary(snapshots, days=7, db_path=db_path, now_ms=ref_ms)
+
+        by_name = {item["poolName"]: item for item in summary}
+        self.assertIn("Gemini 4", by_name)
+        self.assertIn("Claude", by_name)
+        # Gemini 4: 60% (window 1) + 25% (window 2 initial) + 25% (window 2 drop) = 110%
+        self.assertAlmostEqual(by_name["Gemini 4"]["pctUsed"], 110.0, places=2)
+        self.assertAlmostEqual(by_name["Gemini 4"]["fiveHrPoolsUsed"], 1.1, places=2)
+        self.assertEqual(by_name["Gemini 4"]["windowCount"], 2)
+        self.assertEqual(by_name["Gemini 4"]["weightedBurnTokens"], 2_500_000)
+        self.assertEqual(by_name["Gemini 4"]["turns"], 1)
+        self.assertAlmostEqual(by_name["Claude"]["pctUsed"], 15.0, places=2)
+
+        viewer_html = (Path(__file__).resolve().parents[1] / "ui" / "viewer.html").read_text(encoding="utf-8")
+        self.assertIn("quotaBand5h", viewer_html)
+        self.assertIn("quotaBand7d", viewer_html)
+        self.assertIn("quotaWeeklyPills", viewer_html)
+        self.assertIn("weekly_quota_pools", viewer_html)
+        self.assertIn("weekly_remaining_pools", viewer_html)
+        self.assertIn("Weekly Quota", viewer_html)
 
 
 if __name__ == "__main__":

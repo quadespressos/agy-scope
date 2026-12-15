@@ -843,11 +843,15 @@ function buildInjectScript(snap) {
     if (popEl) popEl.classList.toggle('agy-light', isLight);
     pill.classList.remove('healthy', 'warn', 'urgent');
     pill.classList.add(snap.status || 'healthy');
-    const fmtK = (n) => (n >= 1000 ? Math.round(n / 1000) + 'K' : String(n || 0));
+    const fmtK = (raw) => {
+      const n = Number(raw) || 0;
+      if (n >= 1e6) return Math.round(n / 1e5) / 10 + 'M';
+      return n >= 1000 ? Math.round(n / 1000) + 'K' : String(Math.max(0, Math.round(n)));
+    };
     const txt = pill.querySelector('.agy-scope-txt');
     if (txt) {
       txt.textContent = snap.found
-        ? fmtK(snap.totalContextTokens) + '/' + fmtK(snap.compactionCeiling) + ' (' + snap.contextPct + '%) · ' + Math.round(snap.cacheHitPct) + '% ' + (snap.cacheWarmth || 'Warm') + ' · $' + Number(snap.sessionCostUsd || 0).toFixed(2)
+        ? fmtK(snap.totalContextTokens) + '/' + fmtK(snap.compactionCeiling) + ' (' + (Number(snap.contextPct) || 0) + '%) · ' + Math.round(Number(snap.cacheHitPct) || 0) + '% ' + (snap.cacheWarmth || 'Warm') + ' · $' + Number(snap.sessionCostUsd || 0).toFixed(2)
         : 'AGY · No transcript';
     }
     const pop = document.getElementById(POP_ID);
@@ -891,7 +895,7 @@ function buildInjectScript(snap) {
         ['Cache Hit', Number(snap.cacheHitPct || 0).toFixed(1) + '% (' + String(snap.cacheWarmth || 'Warm') + ')'],
         ['Session Cost', '$' + Number(snap.sessionCostUsd || 0).toFixed(4)],
         ['Cache Saved', '$' + Number(snap.sessionCacheSavingsUsd || 0).toFixed(4)],
-        ['Gap / Speed', (snap.gapSeconds ?? '—') + 's · ' + (snap.latestTps ?? '—') + ' t/s'],
+        ['Gap / Speed', (snap.gapSeconds != null ? snap.gapSeconds + 's' : '—') + ' · ' + (snap.latestTps != null ? snap.latestTps + ' t/s' : '— t/s')],
       ];
       for (const [labelText, valText] of cards) {
         const card = document.createElement('div');

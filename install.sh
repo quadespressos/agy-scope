@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ -z "${HOME:-}" ] || [ "$HOME" = "/" ]; then
+  echo "ERROR: HOME is unset or '/'; refusing to run." >&2
+  exit 1
+fi
+
 REPO_URL="${AGY_SCOPE_REPO:-https://github.com/quadespressos/agy-scope.git}"
 TARGET_DIR="${HOME}/.gemini/config/plugins/agy-scope"
 LEGACY_DIR="${HOME}/.gemini/config/plugins/antigravity-context-guard"
@@ -14,16 +19,47 @@ data_dirs() {
   echo "${HOME}/.gemini/antigravity"
 }
 
-# Print (one per line) the agy_scope_* data files that exist in the Antigravity home(s).
+# Directory holding the scrubbed error ring buffer written by scripts/diagnostics.py.
+diag_dir() {
+  if [ -n "${AGY_SCOPE_TELEMETRY_DIR:-}" ]; then
+    echo "$AGY_SCOPE_TELEMETRY_DIR"
+  else
+    echo "${HOME}/.agy-scope"
+  fi
+}
+
+# Print (one per line) the agy_scope_* data files that exist in the Antigravity home(s), plus
+# the diagnostics error log. Only regular files (never symlinks or directories) are listed.
 list_data_files() {
   local d f
   while IFS= read -r d; do
     [ -d "$d" ] || continue
-    for f in "$d"/agy_scope_*; do
-      [ -f "$f" ] && echo "$f"
+    for f in "$d"/agy_scope_* \
+             "$d"/inflight_tools.json "$d"/inflight_tools.json.lock \
+             "$d"/tool_timings.jsonl "$d"/tool_timings.jsonl.lock \
+             "$d"/pre_invocation_dedup.json "$d"/pre_invocation_dedup.json.lock; do
+      if [ -f "$f" ] && [ ! -L "$f" ]; then echo "$f"; fi
     done
+    # Antigravity's per-plugin data dir (stats DB, UI prefs) belongs to AGY Scope alone.
+    if [ -d "$d/plugin_data/agy-scope" ] && [ ! -L "$d/plugin_data/agy-scope" ]; then
+      for f in "$d"/plugin_data/agy-scope/*; do
+        if [ -f "$f" ] && [ ! -L "$f" ]; then echo "$f"; fi
+      done
+    fi
   done < <(data_dirs | awk '!seen[$0]++')
+  d="$(diag_dir)"
+  if [ -d "$d" ]; then
+    for f in "$d"/recent_errors.json "$d"/recent_errors.json.lock "$d"/agy_err_*.tmp; do
+      if [ -f "$f" ] && [ ! -L "$f" ]; then echo "$f"; fi
+    done
+  fi
   return 0
+}
+
+# Print the version from plugin.json (or "unknown").
+plugin_version() {
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("version", "unknown"))' \
+    "$1/plugin.json" 2>/dev/null || echo "unknown"
 }
 
 usage() {
@@ -31,20 +67,35 @@ usage() {
   echo "  Install or update AGY Scope into $TARGET_DIR."
   echo "  --uninstall   Remove $TARGET_DIR."
   echo "  --purge-data  With --uninstall, also delete AGY Scope's local agy_scope_* stats/state"
-  echo "                files (SQLite DB + JSON) from the Antigravity home directory."
+  echo "                files (SQLite DB + JSON) from the Antigravity home directory and its"
+  echo "                diagnostics error log (~/.agy-scope/recent_errors.json)."
 }
 
-if [ "${1:-}" = "--uninstall" ]; then
-  PURGE=0
-  if [ "${2:-}" = "--purge-data" ]; then
-    PURGE=1
-  elif [ -n "${2:-}" ]; then
-    usage >&2
-    exit 1
-  fi
-  if [ -e "$TARGET_DIR" ]; then
+UNINSTALL=0
+PURGE=0
+for arg in "$@"; do
+  case "$arg" in
+    --uninstall) UNINSTALL=1 ;;
+    --purge-data) PURGE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 1 ;;
+  esac
+done
+if [ "$PURGE" = "1" ] && [ "$UNINSTALL" = "0" ]; then
+  echo "ERROR: --purge-data is only valid together with --uninstall." >&2
+  usage >&2
+  exit 1
+fi
+
+if [ "$UNINSTALL" = "1" ]; then
+  if [ -L "$TARGET_DIR" ]; then
+    # A symlinked (developer) checkout: remove only the link, never the linked repository.
+    echo "Removing AGY Scope link $TARGET_DIR (linked checkout left untouched)..."
+    rm -f -- "$TARGET_DIR"
+    echo "AGY Scope uninstalled."
+  elif [ -e "$TARGET_DIR" ]; then
     echo "Removing AGY Scope from $TARGET_DIR..."
-    rm -rf "$TARGET_DIR"
+    rm -rf -- "$TARGET_DIR"
     echo "AGY Scope uninstalled."
   else
     echo "AGY Scope is not installed at $TARGET_DIR."
@@ -57,6 +108,12 @@ if [ "${1:-}" = "--uninstall" ]; then
         echo "  $f"
         rm -f -- "$f"
       done <<< "$DATA_FILES"
+      if [ -z "${AGY_SCOPE_TELEMETRY_DIR:-}" ]; then
+        rmdir -- "${HOME}/.agy-scope" 2>/dev/null || true  # only if now empty
+      fi
+      while IFS= read -r d; do
+        rmdir -- "$d/plugin_data/agy-scope" 2>/dev/null || true  # only if now empty
+      done < <(data_dirs | awk '!seen[$0]++')
     else
       echo ""
       echo "AGY Scope's local stats/state files were kept:"
@@ -66,16 +123,6 @@ if [ "${1:-}" = "--uninstall" ]; then
   fi
   echo "Next step: Restart Antigravity (or remove AGY Scope in Customizations -> Installed)."
   exit 0
-fi
-
-if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
-  usage
-  exit 0
-fi
-
-if [ -n "${1:-}" ]; then
-  usage >&2
-  exit 1
 fi
 
 if ! command -v git >/dev/null 2>&1; then
@@ -96,9 +143,18 @@ fi
 
 mkdir -p "$(dirname "$TARGET_DIR")"
 
-if [ -d "$TARGET_DIR/.git" ]; then
+if [ -L "$TARGET_DIR" ]; then
+  echo "AGY Scope at $TARGET_DIR is a symlink to $(readlink "$TARGET_DIR") (developer checkout); not updating it. Running doctor..."
+elif [ -d "$TARGET_DIR/.git" ]; then
   echo "Updating existing AGY Scope install at $TARGET_DIR..."
+  OLD_VERSION="$(plugin_version "$TARGET_DIR")"
   git -C "$TARGET_DIR" pull --ff-only
+  NEW_VERSION="$(plugin_version "$TARGET_DIR")"
+  if [ "$OLD_VERSION" != "$NEW_VERSION" ]; then
+    echo "Updated AGY Scope v$OLD_VERSION -> v$NEW_VERSION. What changed: $TARGET_DIR/CHANGELOG.md"
+  else
+    echo "AGY Scope is up to date (v$NEW_VERSION)."
+  fi
 elif [ -e "$TARGET_DIR" ]; then
   echo "AGY Scope already exists at $TARGET_DIR (not a git clone); running doctor..."
 else
@@ -114,8 +170,13 @@ if [ -e "$LEGACY_DIR" ]; then
   echo ""
 fi
 
-python3 "$TARGET_DIR/scripts/doctor.py"
+DOCTOR_RC=0
+python3 "$TARGET_DIR/scripts/doctor.py" || DOCTOR_RC=$?
 
 echo ""
+if [ "$DOCTOR_RC" -ne 0 ]; then
+  echo "WARNING: AGY Scope doctor reported failures (exit $DOCTOR_RC); see the [FAIL] lines above."
+fi
 echo "Next step: Restart Antigravity (or toggle AGY Scope in Customizations -> Installed)."
 echo "Tip: Run 'python3 $TARGET_DIR/scripts/transcript_metrics.py --roi' for your 7-day cache ROI report."
+exit "$DOCTOR_RC"

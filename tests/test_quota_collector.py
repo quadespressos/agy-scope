@@ -120,6 +120,55 @@ class TestQuotaCollector(unittest.TestCase):
             self.assertEqual(rows[0]["weightedBurnTokens"], 13500)
             self.assertEqual(rows[0]["outputTokens"], 1000)
 
+    def test_parse_user_quota_summary_and_weekly_delta(self) -> None:
+        raw = {
+            "response": {
+                "groups": [
+                    {
+                        "displayName": "Gemini Models",
+                        "buckets": [
+                            {
+                                "bucketId": "gemini-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 0.813869,
+                                "resetTime": "2026-12-19T22:12:57Z",
+                            },
+                            {
+                                "bucketId": "gemini-5h",
+                                "window": "5h",
+                                "remainingFraction": 0.616169,
+                                "resetTime": "2026-12-13T20:47:19Z",
+                            },
+                        ],
+                    },
+                    {
+                        "displayName": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "bucketId": "3p-weekly",
+                                "window": "weekly",
+                                "remainingFraction": 1,
+                                "resetTime": "2026-12-20T19:36:45Z",
+                            },
+                        ],
+                    },
+                ]
+            }
+        }
+        parsed = qc.parse_user_quota_summary_response(raw)
+        self.assertIsNotNone(parsed)
+        weekly = {p["poolName"]: p for p in parsed["weeklyPools"]}
+        self.assertAlmostEqual(weekly["Gemini 4"]["remainingPct"], 81.3869, places=3)
+        self.assertEqual(weekly["Gemini 4"]["resetTimeIso"], "2026-12-19T22:12:57Z")
+        self.assertAlmostEqual(weekly["Claude"]["remainingPct"], 100.0, places=3)
+        five_h = {p["poolName"]: p for p in parsed["fiveHourPools"]}
+        self.assertAlmostEqual(five_h["Gemini 4"]["remainingPct"], 61.6169, places=3)
+
+        prev = {"lsVersion": "1.0", "pools": [{"poolName": "Gemini 4", "remainingFraction": 0.616, "resetTimeIso": "2026-12-13T20:47:19Z"}]}
+        nxt = {**prev, "weeklyPools": parsed["weeklyPools"]}
+        self.assertTrue(qc._snapshots_have_meaningful_delta(prev, nxt))
+        self.assertFalse(qc._snapshots_have_meaningful_delta(nxt, nxt))
+
 
 if __name__ == "__main__":
     unittest.main()

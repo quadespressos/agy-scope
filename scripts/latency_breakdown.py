@@ -1,6 +1,7 @@
 """Latency breakdown and model-capacity (HTTP 503) tracking from transcript.jsonl.
 
-Stdlib only (plus transcript_metrics for the shared tail reader and timestamp parser).
+Stdlib only (plus transcript_metrics for the shared tail reader and timestamp parser, imported lazily
+so hot hook paths that only need network_hang_risk() do not pay for loading it).
 Pure functions over parsed nodes so they are easy to test.
 """
 
@@ -11,8 +12,6 @@ import time
 from collections import Counter
 from pathlib import Path
 from typing import Any
-
-import transcript_metrics as tm
 
 _CAPACITY_RE = re.compile(r"No capacity available for model ([\w.\-]+)")
 _HTTP_RE = re.compile(r"HTTP (\d{3})")
@@ -30,9 +29,19 @@ PREFILL_BOUND_INPUT_TOKENS = 15_000
 DECODE_BOUND_OUTPUT_TOKENS = 1_500
 REHYDRATION_CACHE_TOKENS = 15_000
 REHYDRATION_MIN_GAP_S = 300.0
+# No single model/tool/system gap is plausibly longer than this: a longer gap is the session sitting
+# idle (laptop asleep, user away, agent finished without a USER_INPUT step) and is counted as user_idle
+# so wall-clock idle never inflates model or system time.
+MAX_ACTIVE_GAP_S = 1800.0
+
+# Real transcripts mark user turns as type USER_INPUT with source USER_EXPLICIT; older fixtures and
+# exports use type USER_EXPLICIT. Both are user turns.
+_USER_TYPES = frozenset({"USER_INPUT", "USER_EXPLICIT"})
 
 _CATEGORY = {
     "PLANNER_RESPONSE": "model_thinking",
+    # Gap after a user turn = time until the model's first step (prompt processing / first token).
+    "USER_INPUT": "model_thinking",
     "USER_EXPLICIT": "model_thinking",
     "GENERIC": "tool_time",
     "ERROR_MESSAGE": "error_retry",
@@ -42,7 +51,23 @@ _CATEGORY = {
 
 def _parse_ts(value: Any) -> float | None:
     """Epoch seconds for an ISO/epoch timestamp (naive ISO is UTC); see transcript_metrics.parse_timestamp."""
+    import transcript_metrics as tm
+
     return tm.parse_timestamp(value)
+
+
+def _safe_int(value: Any) -> int:
+    import transcript_metrics as tm
+
+    return tm._safe_int(value)
+
+
+def is_user_turn(node: dict[str, Any]) -> bool:
+    """True for a real user message (type USER_INPUT/USER_EXPLICIT, or source USER_EXPLICIT on a non-system step)."""
+    ntype = node.get("type")
+    if ntype in _USER_TYPES:
+        return True
+    return node.get("source") == "USER_EXPLICIT" and ntype not in ("SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE")
 
 
 def load_nodes(path: str | Path, *, max_lines: int = 20000) -> list[dict[str, Any]]:
@@ -53,6 +78,8 @@ def load_nodes(path: str | Path, *, max_lines: int = 20000) -> list[dict[str, An
     nodes: list[dict[str, Any]] = []
     if max_lines <= 0:
         return nodes
+    import transcript_metrics as tm
+
     try:
         p = Path(path)
         if p.is_symlink():
@@ -68,10 +95,23 @@ def load_nodes(path: str | Path, *, max_lines: int = 20000) -> list[dict[str, An
 
 
 def parse_error(node: dict[str, Any]) -> dict[str, Any] | None:
-    """Return {model, http, attempt, capacity} for an ERROR_MESSAGE node, else None."""
-    if node.get("type") != "ERROR_MESSAGE":
-        return None
-    text = str(node.get("error") or node.get("content") or "")
+    """Return {model, http, attempt, capacity, timeout} for an API error node, else None.
+
+    ERROR_MESSAGE nodes are read from `error` (or `content`). Other step types (e.g. a GENERIC step with
+    status ERROR whose model call hit "No capacity available ... HTTP 503") are read from their `error`
+    field only, and only when it names an HTTP/capacity failure; their `content` is tool/model text that
+    may merely quote such a message.
+    """
+    ntype = node.get("type")
+    if ntype == "ERROR_MESSAGE":
+        text = str(node.get("error") or node.get("content") or "")
+    else:
+        err = node.get("error")
+        if not isinstance(err, str) or not err:
+            return None
+        if not (_CAPACITY_RE.search(err) or _HTTP_RE.search(err)):
+            return None
+        text = err
     cap = _CAPACITY_RE.search(text)
     http = _HTTP_RE.search(text)
     att = _RETRY_RE.search(text)
@@ -87,16 +127,23 @@ def parse_error(node: dict[str, Any]) -> dict[str, Any] | None:
 def _node_token_counts(node: dict[str, Any]) -> tuple[int, int, int]:
     """Return (input_tokens, cache_read_tokens, output_tokens) for a transcript node."""
     usage = node.get("usage") if isinstance(node.get("usage"), dict) else {}
-    inp = tm._safe_int(node.get("input_tokens") if "input_tokens" in node else usage.get("input_tokens"))
-    cached = tm._safe_int(
+    inp = _safe_int(node.get("input_tokens") if "input_tokens" in node else usage.get("input_tokens"))
+    cached = _safe_int(
         node.get("cache_read_tokens") if "cache_read_tokens" in node else usage.get("cache_read_tokens")
     )
-    out = tm._safe_int(node.get("output_tokens") if "output_tokens" in node else usage.get("output_tokens"))
+    out = _safe_int(node.get("output_tokens") if "output_tokens" in node else usage.get("output_tokens"))
     return inp, cached, out
 
 
 def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
-    """Split wall-clock time between consecutive steps by the type of the earlier step."""
+    """Split wall-clock time between consecutive steps by the type of the earlier step.
+
+    The gap that ends at a user turn is user think/idle time, whatever came before it. Any other gap longer
+    than MAX_ACTIVE_GAP_S is also idle (user_idle), never model/tool/system time.
+    """
+    import transcript_metrics as tm
+
+    parse_ts = tm.parse_timestamp
     totals: Counter[str] = Counter()
     long_gaps: list[dict[str, Any]] = []
     errors_by_model: Counter[str] = Counter()
@@ -108,24 +155,30 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     decode_s = 0.0
     rehydration_hits = 0
     last_planner_ts: float | None = None
+    idle_gaps = 0
     first_ts = last_ts = None
     prev_ts: float | None = None
     prev: dict[str, Any] | None = None
 
     for node in nodes:
-        ts = _parse_ts(node.get("created_at") or node.get("createdAt"))
-        if ts is None:
+        raw_ts = parse_ts(node.get("created_at") or node.get("createdAt"))
+        if raw_ts is None:
             continue
+        # Clamp to a monotonic clock: transcripts interleave out-of-order steps (parallel tool calls,
+        # subagent results). Measuring the next gap from an earlier out-of-order timestamp would count the
+        # same wall-clock span twice, so category seconds summed to more than wall_s (pct > 100%).
+        ts = raw_ts if prev_ts is None else max(raw_ts, prev_ts)
         if first_ts is None:
             first_ts = ts
         last_ts = ts
         if prev is not None and prev_ts is not None:
             gap = max(0.0, ts - prev_ts)
-            cat = (
-                "user_idle"
-                if (prev.get("type") == "PLANNER_RESPONSE" and node.get("type") == "USER_EXPLICIT")
-                else _CATEGORY.get(str(prev.get("type")), "other")
-            )
+            if is_user_turn(node) or gap > MAX_ACTIVE_GAP_S:
+                cat = "user_idle"
+                if gap > MAX_ACTIVE_GAP_S:
+                    idle_gaps += 1
+            else:
+                cat = _CATEGORY.get(str(prev.get("type")), "other")
             totals[cat] += gap
             if prev.get("type") == "PLANNER_RESPONSE" and cat != "user_idle":
                 inp, cached, out = _node_token_counts(prev)
@@ -143,7 +196,8 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
             perr = parse_error(prev)
             if perr and (perr["capacity"] or perr["http"] in (429, 503, 529)):
                 errors_by_model[perr["model"]] += 1
-                error_time_by_model[perr["model"]] += gap
+                if cat != "user_idle":
+                    error_time_by_model[perr["model"]] += gap
                 timeouts += 1 if perr["timeout"] else 0
             if gap >= LONG_GAP_S:
                 long_gaps.append(
@@ -177,6 +231,7 @@ def analyze_latency(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         "capacity_errors_by_model": dict(errors_by_model),
         "error_retry_s_by_model": {k: round(v) for k, v in error_time_by_model.items()},
         "timeouts": timeouts,
+        "idle_gaps": idle_gaps,
         "long_gaps": long_gaps[:25],
         "inference_profile": {
             "prefill_bound_turns": prefill_turns,
@@ -239,8 +294,9 @@ def slow_tool_calls(nodes: list[dict[str, Any]], *, threshold_s: float = SLOW_TO
         ts = _parse_ts(node.get("created_at") or node.get("createdAt"))
         if ts is None:
             continue
-        if prev is not None and prev_ts is not None and prev.get("type") == "GENERIC":
-            if ts - prev_ts >= threshold_s:
+        if prev is not None and prev_ts is not None and prev.get("type") == "GENERIC" and not is_user_turn(node):
+            # A gap ending at a user turn, or longer than MAX_ACTIVE_GAP_S, is idle time, not tool time.
+            if threshold_s <= ts - prev_ts <= MAX_ACTIVE_GAP_S:
                 out.append({"step": prev.get("step_index"), "seconds": round(ts - prev_ts)})
         prev, prev_ts = node, ts
     return out

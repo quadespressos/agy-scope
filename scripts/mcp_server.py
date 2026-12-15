@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -35,8 +37,28 @@ _CACHE_LOCK = threading.Lock()
 _PREFS_LOCK = threading.Lock()
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
-_STRING_ARGS = ("conversation_id", "transcript_path", "goal_summary", "etag", "idempotency_key", "detail", "workspace_path")
+_STRING_ARGS = (
+    "conversation_id",
+    "transcript_path",
+    "goal_summary",
+    "etag",
+    "idempotency_key",
+    "detail",
+    "workspace_path",
+    "user_note",
+)
+_BOOL_ARGS = ("include_subagents", "refresh", "confirm", "include_handoff")
 _MAX_STRING_ARG_LEN = 16_384
+# JSON-RPC error codes (MCP uses -32002 for an unknown resource URI).
+_ERR_PARSE = -32700
+_ERR_INVALID_REQUEST = -32600
+_ERR_METHOD_NOT_FOUND = -32601
+_ERR_INVALID_PARAMS = -32602
+_ERR_INTERNAL = -32603
+_ERR_RESOURCE_NOT_FOUND = -32002
+# Stream the JSON-RPC responses go to while main() runs; sys.stdout is redirected to stderr meanwhile
+# so a stray print() in any imported module can never corrupt the protocol stream.
+_PROTOCOL_OUT: Any = None
 
 
 class ToolArgumentError(ValueError):
@@ -134,6 +156,8 @@ TOOLS = [
             "properties": {
                 "days": {
                     "type": "integer",
+                    "minimum": 1,
+                    "maximum": 90,
                     "description": "Lookback window in days (1-90, default 7).",
                 },
             },
@@ -246,9 +270,66 @@ TOOLS = [
 ]
 
 
-def _send(payload: dict[str, Any]) -> None:
-    sys.stdout.write(json.dumps(payload, ensure_ascii=True) + "\n")
-    sys.stdout.flush()
+def json_safe(obj: Any) -> Any:
+    """Replace non-finite floats (NaN/Infinity) with None; json.dumps would emit invalid JSON for them."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    return obj
+
+
+def dumps_strict(obj: Any) -> str:
+    """Spec-valid JSON (never NaN/Infinity tokens), ASCII-only."""
+    try:
+        return json.dumps(obj, ensure_ascii=True, allow_nan=False)
+    except ValueError:
+        return json.dumps(json_safe(obj), ensure_ascii=True, allow_nan=False)
+
+
+def _send(payload: Any) -> None:
+    out = _PROTOCOL_OUT if _PROTOCOL_OUT is not None else sys.stdout
+    out.write(dumps_strict(payload) + "\n")
+    out.flush()
+
+
+_INFLIGHT: dict[str, tuple[threading.Event, list[Any]]] = {}
+_INFLIGHT_LOCK = threading.Lock()
+
+
+def _single_flight(key: str, fn: Any) -> Any:
+    """Coalesce concurrent identical computations: one leader runs fn(), followers wait for its result.
+
+    Concurrent filesystem scans in threads convoy on the GIL (4 parallel storage scans took ~40x one scan),
+    so sidecar polls + MCP calls arriving together must share one computation instead of racing.
+    """
+    with _INFLIGHT_LOCK:
+        slot = _INFLIGHT.get(key)
+        leader = slot is None
+        if slot is None:
+            slot = (threading.Event(), [])
+            _INFLIGHT[key] = slot
+    event, box = slot
+    if not leader:
+        event.wait()
+        if box and box[0] == "ok":
+            return box[1]
+        if box and box[0] == "err":
+            raise box[1]
+        return fn()
+    try:
+        res = fn()
+        box[:] = ["ok", res]
+        return res
+    except BaseException as exc:
+        box[:] = ["err", exc]
+        raise
+    finally:
+        with _INFLIGHT_LOCK:
+            _INFLIGHT.pop(key, None)
+        event.set()
 
 
 def _ui_prefs_path() -> Path:
@@ -351,15 +432,26 @@ def _load_measured_tool_timings(conversation_id: str | None = None, limit: int =
 
 
 def _get_cached_storage_bloat() -> dict[str, Any]:
-    global _storage_cache
-    now = time.monotonic()
-    with _CACHE_LOCK:
-        if _storage_cache is not None and (now - _storage_cache[0]) < _STORAGE_CACHE_TTL_S:
-            return _storage_cache[1]
-    data = tm.inspect_storage_bloat()
-    with _CACHE_LOCK:
-        _storage_cache = (time.monotonic(), data)
-    return data
+    def _fresh() -> dict[str, Any] | None:
+        with _CACHE_LOCK:
+            if _storage_cache is not None and (time.monotonic() - _storage_cache[0]) < _STORAGE_CACHE_TTL_S:
+                return _storage_cache[1]
+        return None
+
+    def _compute() -> dict[str, Any]:
+        global _storage_cache
+        hit = _fresh()
+        if hit is not None:
+            return hit
+        data = tm.inspect_storage_bloat()
+        with _CACHE_LOCK:
+            _storage_cache = (time.monotonic(), data)
+        return data
+
+    hit = _fresh()
+    if hit is not None:
+        return hit
+    return _single_flight("storage_bloat", _compute)
 
 
 def _validate_transcript_path(raw_path: Any) -> str | None:
@@ -486,15 +578,23 @@ def _get_cached_telemetry_reports() -> tuple[dict[str, Any], dict[str, Any], dic
         hit = _TELEMETRY_REPORT_CACHE.get(cache_key)
     if hit is not None:
         return hit
-    insights = tl.get_learned_insights()
-    daily_trends = tl.get_daily_trends(days=7)
-    weekly_report = tl.get_weekly_report(days=7)
-    res = (insights, daily_trends, weekly_report)
-    with _CACHE_LOCK:
-        if len(_TELEMETRY_REPORT_CACHE) > 8:
-            _TELEMETRY_REPORT_CACHE.clear()
-        _TELEMETRY_REPORT_CACHE[cache_key] = res
-    return res
+
+    def _compute() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        with _CACHE_LOCK:
+            again = _TELEMETRY_REPORT_CACHE.get(cache_key)
+        if again is not None:
+            return again
+        insights = tl.get_learned_insights()
+        daily_trends = tl.get_daily_trends(days=7)
+        weekly_report = tl.get_weekly_report(days=7)
+        res = (insights, daily_trends, weekly_report)
+        with _CACHE_LOCK:
+            if len(_TELEMETRY_REPORT_CACHE) > 8:
+                _TELEMETRY_REPORT_CACHE.clear()
+            _TELEMETRY_REPORT_CACHE[cache_key] = res
+        return res
+
+    return _single_flight(f"telemetry:{cache_key}", _compute)
 
 
 def _compute_etag(args: dict[str, Any]) -> str:
@@ -579,7 +679,43 @@ def _compute_etag(args: dict[str, Any]) -> str:
         return "err"
 
 
+def _plugin_version() -> str:
+    import update_check
+
+    return update_check.installed_version()
+
+
+def _plugin_update_info() -> dict[str, Any]:
+    """Installed version plus cached update status for the dashboard (local reads only, no network)."""
+    try:
+        import update_check
+
+        status = update_check.cached_status() or {}
+        return {
+            "version": update_check.installed_version(),
+            "latest": status.get("latest"),
+            "update_available": bool(status.get("update_available")),
+            "notice": update_check.update_notice(),
+        }
+    except Exception:
+        return {"version": None, "latest": None, "update_available": False, "notice": None}
+
+
 def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
+    """Coalesces concurrent identical dashboard builds; each caller still gets its own etag check."""
+    key_args = {k: args.get(k) for k in ("conversation_id", "transcript_path", "workspace_path")}
+    key = "dashboard:" + json.dumps(key_args, sort_keys=True, default=str)
+    client_etag = args.get("etag")
+    payload = _single_flight(key, lambda: _build_dashboard_payload_uncoalesced({**key_args, "etag": client_etag}))
+    if client_etag and payload.get("etag") == client_etag:
+        return {"unchanged": True, "etag": client_etag}
+    if payload.get("unchanged"):
+        # Leader short-circuited on its etag but this caller's etag differs: build for real.
+        return _build_dashboard_payload_uncoalesced({**key_args, "etag": client_etag})
+    return payload
+
+
+def _build_dashboard_payload_uncoalesced(args: dict[str, Any]) -> dict[str, Any]:
     try:
         poll_interval = 2.0 if not args.get("etag") else 15.0
         qc.poll_and_record_quota(min_poll_interval_s=poll_interval, timeout_s=0.4)
@@ -608,6 +744,8 @@ def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
     ls_diagnostics = qc.scan_language_server_log()
     top_context_eaters = tm.compute_top_context_eaters(metrics.get("path")) if metrics.get("found") else []
     token_saver = _load_token_saver_summary()
+    # Keep the etag signed *before* the build: re-signing here could pair a newer transcript's etag with
+    # older metrics and pin the client to stale data. The cost is one extra rebuild on the next poll.
     return {
         "etag": etag,
         "metrics": metrics,
@@ -620,6 +758,7 @@ def _build_dashboard_payload(args: dict[str, Any]) -> dict[str, Any]:
         "ls_diagnostics": ls_diagnostics,
         "top_context_eaters": top_context_eaters,
         "token_saver": token_saver,
+        "plugin": _plugin_update_info(),
     }
 
 
@@ -643,6 +782,22 @@ def _validate_tool_args(args: dict[str, Any]) -> None:
     prefs = args.get("prefs")
     if prefs is not None and not isinstance(prefs, dict):
         raise ToolArgumentError("Invalid prefs: expected an object.")
+    for key in _BOOL_ARGS:
+        val = args.get(key)
+        if val is not None and not isinstance(val, bool):
+            # A string like "false" is truthy; never silently flip a boolean flag.
+            raise ToolArgumentError(f"Invalid {key}: expected a boolean.")
+    days = args.get("days")
+    if days is not None and (isinstance(days, bool) or not isinstance(days, int)):
+        raise ToolArgumentError("Invalid days: expected an integer between 1 and 90.")
+
+
+def _clean_file_entry(raw: Any) -> str:
+    """Normalize a handoff file path: transcripts often keep tool args JSON-encoded, i.e. wrapped in quotes."""
+    s = str(raw or "").strip()
+    while len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'`":
+        s = s[1:-1].strip()
+    return s
 
 
 def _tool_error(message: str) -> dict[str, Any]:
@@ -778,7 +933,11 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         raw_goal = str(safe_args.get("goal_summary") or extracted.get("goal_summary") or "Continue current task cleanly.").strip()
         goal = tm.redact_secrets(raw_goal)
         raw_files = safe_args.get("files_touched") or extracted.get("files_touched") or []
-        files = [tm.redact_secrets(str(f)) for f in raw_files if f] if isinstance(raw_files, list) else []
+        files = []
+        for f in raw_files if isinstance(raw_files, list) else []:
+            cleaned = tm.redact_secrets(_clean_file_entry(f))
+            if cleaned and cleaned not in files:
+                files.append(cleaned)
         files_md = "\n".join(f"- `{f}`" for f in files) if files else "- (none listed)"
         ctx = tm._safe_int(metrics.get("total_context_tokens"))
         hit = tm._safe_float(metrics.get("cache_hit_pct"))
@@ -805,7 +964,10 @@ def _handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "Start a new conversation and paste this summary as your first prompt."
         )
         session_id = str(conv_id or metrics.get("conversation_id") or "")
-        idem_key = str(safe_args.get("idempotency_key") or goal)
+        # An explicit idempotency_key replays the first result; otherwise dedupe on the rendered content so a
+        # repeat call with different files_touched / diagnostics never returns a stale handoff.
+        explicit_idem = safe_args.get("idempotency_key")
+        idem_key = f"idem:{explicit_idem}" if explicit_idem else f"content:{handoff}"
         cache_key = (session_id, ctx, hashlib.sha256(idem_key.encode("utf-8", errors="replace")).hexdigest()[:16])
         with _CACHE_LOCK:
             cached_handoff = _HANDOFF_CACHE.get(cache_key)
@@ -1002,7 +1164,136 @@ def negotiate_protocol_version(requested: Any) -> str:
     return LATEST_PROTOCOL_VERSION
 
 
+def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
+
+
+def _valid_request_id(req_id: Any) -> bool:
+    if isinstance(req_id, bool):
+        return False
+    if isinstance(req_id, float):
+        return math.isfinite(req_id)
+    return isinstance(req_id, (str, int))
+
+
+def _dispatch(method: str, params: dict[str, Any]) -> Any:
+    """Return a result object, or raise _RpcError for protocol-level failures."""
+    if method == "initialize":
+        return {
+            "protocolVersion": negotiate_protocol_version(params.get("protocolVersion")),
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "agy-scope", "version": _plugin_version()},
+            "instructions": (
+                "AGY Scope monitors live context window usage, KV-cache hit rates, "
+                "inter-turn idle gaps, runaway tool loops, and estimated USD cost. "
+                "Use open_agy_scope to open the side-pane dashboard, get_context_health to inspect "
+                "metrics inline, and prepare_clean_handoff before forced compaction."
+            ),
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        tool_name = params.get("name")
+        if not isinstance(tool_name, str) or not tool_name:
+            raise _RpcError(_ERR_INVALID_PARAMS, "Invalid params: missing tool name")
+        raw_args = params.get("arguments")
+        if raw_args is None:
+            tool_args: dict[str, Any] = {}
+        elif isinstance(raw_args, dict):
+            tool_args = raw_args
+        else:
+            raise _RpcError(_ERR_INVALID_PARAMS, "Invalid params: arguments must be an object")
+        try:
+            return call_tool(tool_name, tool_args)
+        except UnknownToolError:
+            raise _RpcError(_ERR_INVALID_PARAMS, f"Unknown tool: {tool_name[:128]}") from None
+    if method == "resources/list":
+        return {
+            "resources": [
+                {
+                    "uri": APP_URI,
+                    "name": "AGY Scope",
+                    "mimeType": "text/html;profile=mcp-app",
+                    "_meta": {"ui": {"prefersBorder": False}},
+                }
+            ]
+        }
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if method == "resources/read":
+        uri = params.get("uri")
+        if uri != APP_URI:
+            raise _RpcError(_ERR_RESOURCE_NOT_FOUND, f"Resource not found: {str(uri)[:256]}")
+        override_html = os.environ.get("AGY_SCOPE_APP_HTML")
+        html_path = Path(override_html).expanduser() if override_html else VIEWER_HTML_PATH
+        html = html_path.read_text(encoding="utf-8")
+        return {
+            "contents": [
+                {
+                    "uri": APP_URI,
+                    "mimeType": "text/html;profile=mcp-app",
+                    "text": html,
+                    "_meta": {"ui": {"prefersBorder": False}},
+                }
+            ]
+        }
+    raise _RpcError(_ERR_METHOD_NOT_FOUND, f"Method not found: {method[:128]}")
+
+
+class _RpcError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def handle_message(req: Any) -> dict[str, Any] | None:
+    """Handle one decoded JSON-RPC message; returns the response, or None for notifications."""
+    if not isinstance(req, dict):
+        return _rpc_error(None, _ERR_INVALID_REQUEST, "Invalid Request")
+    req_id = req.get("id")
+    method = req.get("method")
+    if req_id is None:
+        # Notification (or id-less request): never answered.
+        return None
+    if not _valid_request_id(req_id):
+        return _rpc_error(None, _ERR_INVALID_REQUEST, "Invalid Request: id must be a string or number")
+    if not isinstance(method, str) or not method:
+        return _rpc_error(req_id, _ERR_INVALID_REQUEST, "Invalid Request: method must be a non-empty string")
+    raw_params = req.get("params")
+    if raw_params is None:
+        params: dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return _rpc_error(req_id, _ERR_INVALID_PARAMS, "Invalid params: expected object")
+    try:
+        result = _dispatch(method, params)
+    except _RpcError as exc:
+        return _rpc_error(req_id, exc.code, exc.message)
+    except Exception as exc:  # noqa: BLE001 - never let one request kill the server
+        return _rpc_error(req_id, _ERR_INTERNAL, f"Internal error: {exc}"[:2000])
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def _handle_line(raw: str) -> Any:
+    try:
+        req = json.loads(raw)
+    except Exception:  # JSONDecodeError, RecursionError on absurd nesting, ...
+        return _rpc_error(None, _ERR_PARSE, "Parse error")
+    if isinstance(req, list):
+        # JSON-RPC batch (MCP 2025-03-26); later revisions dropped batching but answering is harmless.
+        if not req:
+            return _rpc_error(None, _ERR_INVALID_REQUEST, "Invalid Request")
+        responses = [r for r in (handle_message(item) for item in req[:256]) if r is not None]
+        return responses or None
+    return handle_message(req)
+
+
 def main() -> int:
+    global _PROTOCOL_OUT
     try:
         import server_stamp
 
@@ -1015,130 +1306,18 @@ def main() -> int:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
-    for line in sys.stdin:
-        raw = line.strip()
-        if not raw:
-            continue
-        try:
-            req = json.loads(raw)
-        except Exception:
-            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
-            continue
-        if not isinstance(req, dict):
-            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
-            continue
-        req_id = req.get("id")
-        method = req.get("method")
-        if req_id is None:
-            # Notification (or id-less request): never answered.
-            continue
-        raw_params = req.get("params")
-        if raw_params is None:
-            params: dict[str, Any] = {}
-        elif isinstance(raw_params, dict):
-            params = raw_params
-        else:
-            _send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32602, "message": "Invalid params: expected object"},
-                }
-            )
-            continue
-        try:
-            if method == "initialize":
-                result = {
-                    "protocolVersion": negotiate_protocol_version(params.get("protocolVersion")),
-                    "capabilities": {"tools": {}, "resources": {}},
-                    "serverInfo": {"name": "agy-scope", "version": "0.2.0"},
-                    "instructions": (
-                        "AGY Scope monitors live context window usage, KV-cache hit rates, "
-                        "inter-turn idle gaps, runaway tool loops, and estimated USD cost. "
-                        "Use open_agy_scope to open the side-pane dashboard, get_context_health to inspect "
-                        "metrics inline, and prepare_clean_handoff before forced compaction."
-                    ),
-                }
-            elif method == "ping":
-                result = {}
-            elif method == "tools/list":
-                result = {"tools": TOOLS}
-            elif method == "tools/call":
-                tool_name = params.get("name")
-                if not isinstance(tool_name, str) or not tool_name:
-                    _send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32602, "message": "Invalid params: missing tool name"},
-                        }
-                    )
-                    continue
-                raw_args = params.get("arguments")
-                if raw_args is None:
-                    tool_args: dict[str, Any] = {}
-                elif isinstance(raw_args, dict):
-                    tool_args = raw_args
-                else:
-                    _send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32602, "message": "Invalid params: arguments must be an object"},
-                        }
-                    )
-                    continue
-                try:
-                    result = call_tool(tool_name, tool_args)
-                except UnknownToolError:
-                    _send(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {"code": -32602, "message": f"Unknown tool: {tool_name[:128]}"},
-                        }
-                    )
-                    continue
-            elif method == "resources/list":
-                result = {
-                    "resources": [
-                        {
-                            "uri": APP_URI,
-                            "name": "AGY Scope",
-                            "mimeType": "text/html;profile=mcp-app",
-                            "_meta": {"ui": {"prefersBorder": False}},
-                        }
-                    ]
-                }
-            elif method == "resources/read":
-                uri = params.get("uri")
-                if uri != APP_URI:
-                    raise ValueError(f"Unknown resource URI: {uri}")
-                override_html = os.environ.get("AGY_SCOPE_APP_HTML")
-                html_path = Path(override_html).expanduser() if override_html else VIEWER_HTML_PATH
-                html = html_path.read_text(encoding="utf-8")
-                result = {
-                    "contents": [
-                        {
-                            "uri": APP_URI,
-                            "mimeType": "text/html;profile=mcp-app",
-                            "text": html,
-                            "_meta": {"ui": {"prefersBorder": False}},
-                        }
-                    ]
-                }
-            else:
-                _send(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": {"code": -32601, "message": f"Method not found: {method}"},
-                    }
-                )
+    _PROTOCOL_OUT = sys.stdout
+    try:
+        for line in sys.stdin:
+            raw = line.strip()
+            if not raw:
                 continue
-            _send({"jsonrpc": "2.0", "id": req_id, "result": result})
-        except Exception as exc:
-            _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": str(exc)}})
+            with contextlib.redirect_stdout(sys.stderr):
+                response = _handle_line(raw)
+            if response is not None:
+                _send(response)
+    finally:
+        _PROTOCOL_OUT = None
     return 0
 
 

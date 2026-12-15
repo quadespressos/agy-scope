@@ -144,6 +144,8 @@
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { transition: none !important; animation: none !important; }
     }
+    /* The hidden attribute must win over component display rules (e.g. .value-hero is flex). */
+    [hidden] { display: none !important; }
 
     .app-shell {
       display: flex;
@@ -199,6 +201,16 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .update-banner {
+      margin: 0 12px 8px;
+      padding: 6px 10px;
+      border-radius: 10px;
+      font-size: 12px;
+      line-height: 1.35;
+      background: var(--md-sys-color-primary-container);
+      color: var(--md-sys-color-on-primary-container);
+      overflow-wrap: anywhere;
+    }
     .brand-sub {
       font-size: 11px;
       line-height: 1.2;
@@ -217,7 +229,7 @@
     .live-pill {
       position: relative;
       height: 28px;
-      padding: 0 10px;
+      padding: 0 8px;
       border: 1px solid var(--md-sys-color-outline-variant);
       border-radius: 9999px;
       background: var(--md-sys-color-surface-container-lowest);
@@ -227,7 +239,7 @@
       font-weight: 500;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
       cursor: pointer;
       white-space: nowrap;
       flex-shrink: 0;
@@ -343,26 +355,26 @@
       .top-bar { gap: 4px; padding: 0 4px; min-height: 48px; }
       .brand { gap: 8px; }
       .brand-title { font-size: 14px; }
-      .top-actions { gap: 0; }
+      .top-actions { gap: 4px; }
       .icon-btn { width: 40px; height: 40px; }
       .icon-btn::before { inset: -4px; }
       .pill-btn.compact { height: 36px; min-height: 36px; padding: 0 8px; }
       .pill-btn.compact::before { inset: -6px -4px; }
       .pill-btn.compact .pill-label { display: none; }
-      .live-pill { padding: 0 7px; }
+      .live-pill { padding: 0 8px; }
       .live-pill .live-pill-label { display: none; }
     }
     @container shell (max-width: 380px) {
       .top-bar { gap: 4px; padding: 0 4px; min-height: 48px; }
       .brand { gap: 8px; }
       .brand-title { font-size: 14px; }
-      .top-actions { gap: 0; }
+      .top-actions { gap: 4px; }
       .icon-btn { width: 40px; height: 40px; }
       .icon-btn::before { inset: -4px; }
       .pill-btn.compact { height: 36px; min-height: 36px; padding: 0 8px; }
       .pill-btn.compact::before { inset: -6px -4px; }
       .pill-btn.compact .pill-label { display: none; }
-      .live-pill { padding: 0 7px; }
+      .live-pill { padding: 0 8px; }
       .live-pill .live-pill-label { display: none; }
     }
     @media (max-width: 440px) {
@@ -436,9 +448,9 @@
     .why-card-detail { font-size: 11px; color: var(--md-sys-color-on-surface-variant); }
     .why-card-actions { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
     .why-card-actions .pill-btn.compact {
-      height: 34px;
-      min-height: 34px;
-      padding: 0 14px;
+      height: 36px;
+      min-height: 36px;
+      padding: 0 16px;
       font-size: 12px;
     }
     .why-card-actions .pill-btn.compact::before { inset: -7px 0; }
@@ -465,23 +477,22 @@
       display: flex;
       flex-direction: column;
       gap: 4px;
-      padding: 12px;
-      border-radius: 12px;
-      background: var(--md-sys-color-surface-container-low);
-      border: 1px solid color-mix(in srgb, var(--md-sys-color-primary) 22%, transparent);
+      padding: 12px 16px;
+      border-radius: 16px;
+      background: var(--md-sys-color-surface-container);
     }
     .value-hero-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; width: 100%; }
     .value-hero-kicker-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
     .value-hero-kicker { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--md-sys-color-primary); white-space: nowrap; }
     .value-hero-headline-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .scope-pills { display: inline-flex; align-items: center; gap: 2px; background: var(--md-sys-color-surface-container); padding: 2px; border-radius: 9999px; flex-shrink: 0; }
-    .scope-pill { position: relative; border: 0; background: transparent; color: var(--md-sys-color-on-surface-variant); font-size: 10.5px; font-weight: 600; padding: 4px 8px; border-radius: 9999px; cursor: pointer; white-space: nowrap; line-height: 1.2; }
+    .scope-pills { display: inline-flex; align-items: center; gap: 2px; background: var(--md-sys-color-surface-container-high); padding: 2px; border-radius: 9999px; flex-shrink: 0; }
+    .scope-pill { position: relative; border: 0; background: transparent; color: var(--md-sys-color-on-surface-variant); font-size: 11px; font-weight: 600; padding: 4px 8px; border-radius: 9999px; cursor: pointer; white-space: nowrap; line-height: 1.2; }
     .scope-pill::before { content: ""; position: absolute; inset: -12px 0; }
     .scope-pill[aria-pressed="true"] { background: var(--md-sys-color-primary); color: var(--md-sys-color-on-primary); }
     body:not(.pro-mode) .pro-only { display: none !important; }
-    .value-hero-headline { font-size: clamp(15px, 4.5cqi, 17px); font-weight: 700; color: var(--md-sys-color-on-surface); line-height: 1.25; min-width: 0; }
+    .value-hero-headline { font-family: var(--md-ref-typeface-brand); font-size: clamp(15px, 4.5cqi, 18px); font-weight: 600; color: var(--md-sys-color-on-surface); line-height: 1.25; min-width: 0; font-variant-numeric: tabular-nums; }
     .value-hero-sub { font-size: 11px; line-height: 1.35; color: var(--md-sys-color-on-surface-variant); }
-    .value-hero-badge { font-size: 12px; font-weight: 700; padding: 4px 12px; border-radius: 9999px; background: color-mix(in srgb, var(--md-sys-color-success) 16%, transparent); color: var(--md-sys-color-on-surface); white-space: nowrap; flex-shrink: 0; }
+    .value-hero-badge { font-size: 11px; font-weight: 600; padding: 4px 12px; border-radius: 9999px; background: var(--md-sys-color-success-container); color: var(--md-sys-color-on-success-container); white-space: nowrap; flex-shrink: 0; font-variant-numeric: tabular-nums; }
     .payload-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
     .payload-chip {
       display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 4px;
@@ -493,13 +504,13 @@
     .ttl-bar-fill { height: 100%; width: 0%; border-radius: 9999px; background: var(--md-sys-color-success); transition: width 0.6s linear, background-color 0.25s ease; }
     .ttl-bar-fill.cooling { background: var(--md-sys-color-warning); }
     .ttl-bar-fill.cold, .ttl-bar-fill.expired { background: var(--md-sys-color-error); }
-    .parent-crumb { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 10px; background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); font-size: 11.5px; font-weight: 600; }
+    .parent-crumb { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 8px; background: var(--md-sys-color-secondary-container); color: var(--md-sys-color-on-secondary-container); font-size: 11.5px; font-weight: 600; }
     #parentCrumbLabel { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
     #backToParentBtn { flex-shrink: 0; }
-    .eaters-list { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+    .eaters-list { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; }
     .eater-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; }
     .eater-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--md-sys-color-on-surface); }
-    .eater-bar-wrap { flex: 0 0 72px; height: 5px; border-radius: 9999px; background: var(--md-sys-color-surface-container-high); overflow: hidden; }
+    .eater-bar-wrap { flex: 0 0 72px; height: 4px; border-radius: 9999px; background: var(--md-sys-color-surface-container-high); overflow: hidden; }
     .eater-bar-fill { height: 100%; background: var(--md-sys-color-primary); border-radius: 9999px; }
     .subagent-row-clickable { cursor: pointer; }
     .subagent-row-clickable:hover td { background: var(--md-sys-color-surface-container-high); }
@@ -592,7 +603,7 @@
     }
     .toolbar-top {
       display: flex;
-      flex-wrap: wrap;
+      flex-wrap: nowrap;
       align-items: center;
       justify-content: space-between;
       gap: 4px 8px;
@@ -641,8 +652,8 @@
       min-height: 36px;
       padding: 4px 12px;
       border-radius: 8px;
-      border: 1px solid var(--md-sys-color-outline-variant);
-      background: var(--md-sys-color-surface-container-low);
+      border: none;
+      background: var(--md-sys-color-surface-container);
       color: var(--md-sys-color-on-surface);
       display: flex;
       align-items: center;
@@ -795,24 +806,31 @@
         grid-template-columns: repeat(2, minmax(0, 1fr));
       }
       .kpi-card {
-        padding: 8px 12px;
+        padding: 12px;
         gap: 4px;
         border-radius: 12px;
       }
       .kpi-card .kpi-head {
-        flex-direction: column;
-        align-items: flex-start;
-        gap: 4px;
+        flex-direction: row;
+        align-items: center;
+        justify-content: space-between;
+        /* Wrap the badge under the label instead of ellipsizing "Session Cost" to "Se…". */
+        flex-wrap: wrap;
+        gap: 2px 4px;
+      }
+      .kpi-card .kpi-label {
+        flex: 1 1 auto;
       }
       .kpi-card .kpi-val {
         font-size: 16px;
+        white-space: nowrap;
       }
       .kpi-card .kpi-sub {
         font-size: 10.5px;
       }
       .toolbar-top {
         gap: 4px;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
       }
       .tab-btn {
         height: 40px;
@@ -842,6 +860,12 @@
     @container pane (max-width: 249px) {
       .kpi-grid {
         grid-template-columns: minmax(0, 1fr);
+      }
+    }
+    @container pane (max-width: 300px) {
+      /* Very narrow side pane: let the Simple/Pro toggle drop under the tabs instead of clipping. */
+      .toolbar-top {
+        flex-wrap: wrap;
       }
     }
     @container pane (min-width: 361px) and (max-width: 679px) {
@@ -889,6 +913,12 @@
       letter-spacing: -0.02em;
       line-height: 1.15;
       font-variant-numeric: tabular-nums;
+    }
+    .kpi-unit {
+      font-size: 11px;
+      font-weight: 400;
+      color: var(--md-sys-color-on-surface-variant);
+      letter-spacing: 0;
     }
     .kpi-val.stale {
       color: var(--md-sys-color-on-surface-variant);
@@ -1130,20 +1160,107 @@
     .quota-row {
       background: var(--md-sys-color-surface-container-low);
       border-radius: 12px;
-      padding: 8px 12px;
+      padding: 12px;
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      flex-wrap: wrap;
+      flex-direction: column;
+      gap: 12px;
       font-size: 12px;
+    }
+    .quota-band {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .quota-band.hidden {
+      display: none;
+    }
+    .quota-band-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .quota-window-tag {
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      background: var(--md-sys-color-surface-container-high);
+      color: var(--md-sys-color-on-surface-variant);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .quota-window-tag.warn {
+      background: var(--md-sys-color-warning-container);
+      color: var(--md-sys-color-on-warning-container);
+    }
+    .quota-window-tag.hidden {
+      display: none;
+    }
+    .quota-anomalies-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .quota-anomalies-row.hidden {
+      display: none;
     }
     .quota-pills {
       display: flex;
-      align-items: center;
+      flex-direction: column;
       gap: 8px;
-      flex-wrap: wrap;
+      width: 100%;
     }
+    .quota-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      width: 100%;
+    }
+    .quota-item-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11.5px;
+    }
+    .quota-item-name {
+      font-weight: 500;
+      color: var(--md-sys-color-on-surface);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .quota-item-meta {
+      font-family: var(--md-ref-typeface-mono);
+      font-size: 11px;
+      color: var(--md-sys-color-on-surface-variant);
+      white-space: nowrap;
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .quota-item-meta strong {
+      font-weight: 600;
+      color: var(--md-sys-color-on-surface);
+    }
+    .quota-bar-track {
+      height: 4px;
+      border-radius: 9999px;
+      background: var(--md-sys-color-surface-container-high);
+      overflow: hidden;
+      width: 100%;
+    }
+    .quota-bar-fill {
+      height: 100%;
+      border-radius: 9999px;
+      background: var(--md-sys-color-success);
+      transition: width 250ms var(--md-sys-motion-easing);
+    }
+    .quota-bar-fill.warn { background: var(--md-sys-color-warning); }
+    .quota-bar-fill.err { background: var(--md-sys-color-error); }
+    .quota-bar-fill.info { background: var(--md-sys-color-primary); }
 
     /* Trend Chart Card */
     .chart-card {
@@ -1178,31 +1295,94 @@
       gap: 8px;
     }
     .alert-banner {
-      border-radius: 8px;
+      border-radius: 12px;
       padding: 8px 12px;
       background: var(--md-sys-color-warning-container);
       color: var(--md-sys-color-on-warning-container);
+      border-left: 3px solid var(--md-sys-color-warning);
       display: flex;
-      align-items: center;
-      justify-content: space-between;
+      flex-direction: column;
       gap: 8px;
       font-size: 12px;
-      line-height: 1.4;
+      line-height: 1.45;
       word-break: break-word;
-      flex-wrap: wrap;
     }
     .alert-banner-main {
       display: flex;
       align-items: flex-start;
       gap: 8px;
-      flex: 1 1 200px;
       min-width: 0;
+    }
+    .alert-banner-text {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .alert-banner-title {
+      font-weight: 600;
+      font-size: 12px;
+    }
+    .alert-banner-sub {
+      font-size: 11px;
+      opacity: 0.9;
+    }
+    .alert-banner-footer {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding-left: 24px;
+    }
+    .fork-point-card {
+      border-radius: 12px;
+      padding: 12px;
+      background: var(--md-sys-color-surface-container);
+      color: var(--md-sys-color-on-surface);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .fork-point-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .fork-point-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      color: var(--md-sys-color-on-surface);
+    }
+    .fork-point-meta {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      background: var(--md-sys-color-surface-container-high);
+      color: var(--md-sys-color-on-surface-variant);
+      white-space: nowrap;
+    }
+    .fork-point-sub {
+      font-size: 11px;
+      color: var(--md-sys-color-on-surface-variant);
+    }
+    .fork-point-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
     }
     .alert-action-btn {
       position: relative;
-      border: 1px solid var(--md-sys-color-outline);
-      background: var(--md-sys-color-surface-container-lowest);
-      color: var(--md-sys-color-on-surface);
+      border: none;
+      background: var(--md-sys-color-secondary-container);
+      color: var(--md-sys-color-on-secondary-container);
       border-radius: 9999px;
       padding: 4px 12px;
       font-size: 11px;
@@ -1210,23 +1390,31 @@
       cursor: pointer;
       white-space: nowrap;
       flex-shrink: 0;
+      transition: filter 150ms var(--md-sys-motion-easing);
+    }
+    .alert-action-btn.primary {
+      background: var(--md-sys-color-primary);
+      color: var(--md-sys-color-on-primary);
     }
     .alert-action-btn::before {
       content: "";
       position: absolute;
       inset: -12px -4px;
     }
-    .alert-action-btn:hover { background: var(--md-sys-color-surface-container); }
+    .alert-action-btn:hover { filter: brightness(0.95); }
     .alert-actions {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 8px;
       flex-wrap: wrap;
-      flex-shrink: 0;
+      flex-shrink: 1;
+      min-width: 0;
+      max-width: 100%;
     }
-    .alert-banner.urgent {
+      .alert-banner.urgent {
       background: var(--md-sys-color-error-container);
       color: var(--md-sys-color-on-error-container);
+      border-left-color: var(--md-sys-color-error);
     }
 
     /* Table Controls & Data Table */
@@ -1372,8 +1560,8 @@
     .diag-section {
       display: flex;
       flex-direction: column;
-      gap: 6px;
-      padding-top: 6px;
+      gap: 8px;
+      padding-top: 8px;
       border-top: 1px solid var(--md-sys-color-outline-variant);
     }
     .diag-section:first-of-type {
@@ -1390,7 +1578,7 @@
     .diag-chips {
       display: flex;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 8px;
       align-items: center;
       font-size: 11px;
     }
@@ -1453,12 +1641,12 @@
       display: flex;
       justify-content: flex-end;
       flex-wrap: wrap;
-      gap: 6px;
+      gap: 8px;
     }
     .dialog-actions .pill-btn {
       height: 36px;
       min-height: 36px;
-      padding: 0 14px;
+      padding: 0 16px;
       font-size: 12px;
     }
     .dialog-actions .pill-btn::before {
@@ -1575,6 +1763,7 @@
         </div>
       </div>
     </header>
+    <div class="update-banner" id="updateBanner" role="status" hidden></div>
 
     <main class="content-pane">
       <div class="toolbar">
@@ -1689,8 +1878,22 @@
         </div>
 
         <div class="quota-row hidden" id="quotaRow">
-          <span class="runway-title">Quota Pools</span>
-          <div class="quota-pills" id="quotaPills"></div>
+          <div class="quota-band hidden" id="quotaBand5h">
+            <span class="quota-band-label">
+              <span class="runway-title">Quota Pools</span>
+              <span class="quota-window-tag">5h</span>
+            </span>
+            <div class="quota-pills" id="quotaPills"></div>
+          </div>
+          <div class="quota-band hidden" id="quotaBand7d">
+            <span class="quota-band-label">
+              <span class="runway-title" id="quotaBand7dTitle">Weekly Quota</span>
+              <span class="quota-window-tag">7d</span>
+              <span class="quota-window-tag hidden" id="quotaRatioPill"></span>
+            </span>
+            <div class="quota-pills" id="quotaWeeklyPills"></div>
+          </div>
+          <div class="quota-anomalies-row hidden" id="quotaAnomaliesRow"></div>
         </div>
 
         <div class="rule-bloat-row hidden" id="ruleBloatRow">
@@ -2011,6 +2214,14 @@
       return '';
     }
 
+    function scrollBehavior() {
+      try {
+        return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+      } catch {
+        return 'auto';
+      }
+    }
+
     function safeNum(val, fallback = 0) {
       const n = Number(val);
       return Number.isFinite(n) ? n : fallback;
@@ -2068,8 +2279,32 @@
       return '';
     }
 
+    // Compact idle duration: 45m, 3h 20m, 23d 4h (avoids "33078m+ idle").
+    function fmtIdle(sec) {
+      const s = Math.max(0, Math.floor(safeNum(sec, 0)));
+      const mins = Math.floor(s / 60);
+      if (mins < 60) return `${mins}m`;
+      const hrs = Math.floor(mins / 60);
+      if (hrs < 24) return mins % 60 ? `${hrs}h ${mins % 60}m` : `${hrs}h`;
+      const days = Math.floor(hrs / 24);
+      return hrs % 24 ? `${days}d ${hrs % 24}h` : `${days}d`;
+    }
+
+    // Seconds -> 42s / 7m 05s / 7h 07m for long wall-clock totals.
+    function fmtSecs(sec) {
+      const s = Math.max(0, safeNum(sec, 0));
+      if (s < 90) return `${s < 10 ? Math.round(s * 10) / 10 : Math.round(s)}s`;
+      const total = Math.round(s);
+      const mins = Math.floor(total / 60);
+      if (mins < 60) return `${mins}m ${String(total % 60).padStart(2, '0')}s`;
+      return `${Math.floor(mins / 60)}h ${String(mins % 60).padStart(2, '0')}m`;
+    }
+
     function fmtUsd(v) {
-      const n = Number(v || 0);
+      const n = safeNum(v, 0);
+      if (n < 0) return `-${fmtUsd(-n)}`;
+      if (n >= 1000) return `$${Math.round(n).toLocaleString()}`;
+      if (n >= 1) return `$${n.toFixed(2)}`;
       return n >= 0.01 ? `$${n.toFixed(3)}` : `$${n.toFixed(4)}`;
     }
 
@@ -2352,21 +2587,62 @@
       });
     }
 
+    // Arrays of records from the backend: drop null/scalar entries so renderers can
+    // dereference fields without guarding every element.
+    function objArr(v) {
+      return Array.isArray(v) ? v.filter((x) => x && typeof x === 'object' && !Array.isArray(x)) : [];
+    }
+    function isObj(v) {
+      return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+    }
+    function idStr(v) {
+      return typeof v === 'string' ? v : (typeof v === 'number' && Number.isFinite(v) ? String(v) : '');
+    }
+
+    function normalizeMetrics(raw) {
+      if (!isObj(raw)) return { found: false };
+      const m = { ...raw };
+      ['recent_turns', 'subagents', 'mcp_server_breakdown', 'quota_calibration', 'weekly_quota_pools', 'weekly_remaining_pools'].forEach((k) => {
+        if (m[k] != null) m[k] = objArr(m[k]);
+      });
+      if (Array.isArray(m.quota_pools)) m.quota_pools = objArr(m.quota_pools);
+      if (m.alerts != null) m.alerts = Array.isArray(m.alerts) ? m.alerts.filter((a) => a != null && a !== '').map(String) : [];
+      if (m.degraded != null && !Array.isArray(m.degraded)) m.degraded = [];
+      if (Array.isArray(m.degraded)) m.degraded = m.degraded.filter((d) => d != null).map(String);
+      m.conversation_id = idStr(m.conversation_id);
+      if (m.model != null && typeof m.model !== 'string') m.model = String(m.model);
+      if (m.title != null && typeof m.title !== 'string') m.title = String(m.title);
+      return m;
+    }
+
+    function renderUpdateBanner() {
+      const el = document.getElementById('updateBanner');
+      if (!el) return;
+      const notice = state.plugin && typeof state.plugin.notice === 'string' ? state.plugin.notice : '';
+      el.textContent = notice;
+      el.hidden = !notice;
+    }
+
     function applyDashboard(payload) {
-      if (payload.unchanged) return;
+      if (!isObj(payload) || payload.unchanged) return;
       if (payload.etag) state.etag = String(payload.etag);
-      state.conversations = Array.isArray(payload.conversations) ? payload.conversations : [];
-      state.metrics = payload.metrics || { found: false };
-      state.insights = Array.isArray(payload.insights?.models) ? payload.insights.models : [];
-      state.usageRollups = (payload.insights && typeof payload.insights.usage_rollups === 'object' && payload.insights.usage_rollups) ? payload.insights.usage_rollups : {};
-      state.dailyTrends = Array.isArray(payload.daily_trends) ? payload.daily_trends : [];
-      state.weeklyReport = (payload.weekly_report && typeof payload.weekly_report === 'object') ? payload.weekly_report : null;
-      state.storage = payload.storage || null;
-      state.ruleBloat = payload.rule_bloat || null;
-      state.lsDiagnostics = payload.ls_diagnostics || null;
-      state.topContextEaters = Array.isArray(payload.top_context_eaters) ? payload.top_context_eaters : [];
-      state.tieringAdvisories = Array.isArray(payload.insights?.tiering_advisories) ? payload.insights.tiering_advisories : [];
-      state.tokenSaver = payload.token_saver && typeof payload.token_saver === 'object' ? payload.token_saver : null;
+      state.conversations = objArr(payload.conversations)
+        .filter((c) => idStr(c.conversation_id))
+        .map((c) => ({ ...c, conversation_id: idStr(c.conversation_id), title: c.title == null ? '' : String(c.title) }));
+      state.metrics = normalizeMetrics(payload.metrics);
+      const ins = isObj(payload.insights) ? payload.insights : {};
+      state.insights = objArr(ins.models);
+      state.usageRollups = isObj(ins.usage_rollups) ? ins.usage_rollups : {};
+      state.dailyTrends = objArr(payload.daily_trends);
+      state.weeklyReport = isObj(payload.weekly_report) ? payload.weekly_report : null;
+      state.storage = isObj(payload.storage) ? { ...payload.storage, areas: objArr(payload.storage.areas) } : null;
+      state.ruleBloat = isObj(payload.rule_bloat) ? { ...payload.rule_bloat, files: objArr(payload.rule_bloat.files) } : null;
+      state.lsDiagnostics = isObj(payload.ls_diagnostics) ? payload.ls_diagnostics : null;
+      state.topContextEaters = objArr(payload.top_context_eaters);
+      state.tieringAdvisories = objArr(ins.tiering_advisories);
+      state.tokenSaver = isObj(payload.token_saver) ? payload.token_saver : null;
+      state.plugin = isObj(payload.plugin) ? payload.plugin : null;
+      renderUpdateBanner();
       const nextConvId = state.metrics.conversation_id || '';
       if (nextConvId && state._lastLatencyConvId && state._lastLatencyConvId !== nextConvId) {
         state.latencyDiag = null;
@@ -2400,15 +2676,23 @@
         const cliffLbl = cliffS >= 3600
           ? (cliffS % 3600 === 0 ? `${cliffS / 3600}h` : `${Math.floor(cliffS / 3600)}h${Math.floor((cliffS % 3600) / 60)}m`)
           : (cliffS >= 60 && cliffS % 60 === 0 ? `${cliffS / 60}m` : `${cliffS}s`);
+        // Self-contained (no outer helper) so this function can be unit-tested in isolation:
+        // 45m / 3h 20m / 23d 4h instead of "33078m+ idle".
+        const idleMins = Math.floor(elapsed / 60);
+        const idleHrs = Math.floor(idleMins / 60);
+        const idleLbl = idleMins < 60
+          ? `${idleMins}m`
+          : idleHrs < 24
+            ? (idleMins % 60 ? `${idleHrs}h ${idleMins % 60}m` : `${idleHrs}h`)
+            : (idleHrs % 24 ? `${Math.floor(idleHrs / 24)}d ${idleHrs % 24}h` : `${Math.floor(idleHrs / 24)}d`);
         const durableLbl = durableTtlS >= 3600 && durableTtlS % 3600 === 0 ? `${durableTtlS / 3600}h` : `${Math.round(durableTtlS / 60)}m`;
-        const idleMin = Math.floor(elapsed / 60);
         let warmth = `Warm (${elapsed}s/${gapThresh}s · ${remMin}m${remSec}s to ${cliffLbl} cliff)`;
         let warmthState = 'warm';
         let ttlTotalS = cliffS;
         let ttlRemS = rem;
         if (durableTtlS > cliffS) {
           if (elapsed >= durableTtlS) {
-            warmth = `Expired (${idleMin}m+ idle · past ${durableLbl} SSD TTL)`;
+            warmth = `Expired (${idleLbl}+ idle · past ${durableLbl} SSD TTL)`;
             warmthState = 'expired';
             ttlTotalS = durableTtlS;
             ttlRemS = 0;
@@ -2416,7 +2700,7 @@
             const ssdRem = Math.max(0, durableTtlS - elapsed);
             const ssdH = Math.floor(ssdRem / 3600);
             const ssdM = Math.floor((ssdRem % 3600) / 60);
-            warmth = `SSD Warm (${idleMin}m idle · ${ssdH}h${String(ssdM).padStart(2, '0')}m left on ${durableLbl} SSD)`;
+            warmth = `SSD Warm (${idleLbl} idle · ${ssdH}h${String(ssdM).padStart(2, '0')}m left on ${durableLbl} SSD)`;
             warmthState = 'warm';
             ttlTotalS = durableTtlS;
             ttlRemS = ssdRem;
@@ -2425,10 +2709,10 @@
             warmthState = 'cooling';
           }
         } else if (elapsed >= (cliffS >= 1140 ? cliffS + 840 : 1140)) {
-          warmth = `Expired (${idleMin}m+ idle · past ${cliffLbl} cache TTL)`;
+          warmth = `Expired (${idleLbl}+ idle · past ${cliffLbl} cache TTL)`;
           warmthState = 'expired';
         } else if (elapsed >= cliffS) {
-          warmth = `Cold (${idleMin}m+ idle · past ${cliffLbl} cliff)`;
+          warmth = `Cold (${idleLbl}+ idle · past ${cliffLbl} cliff)`;
           warmthState = 'cold';
         } else if (elapsed >= gapThresh) {
           warmth = `Cooling (${elapsed}s >= ${gapThresh}s · ${remMin}m${remSec}s left)`;
@@ -2438,13 +2722,13 @@
           el.textContent = `${warmth} · Steps: ${steps}`;
         } else {
           const simpleWarmth = warmthState === 'expired'
-            ? `Expired (${idleMin}m+ idle)`
+            ? `Expired (${idleLbl}+ idle)`
             : warmthState === 'cold'
-              ? `Cold (${idleMin}m+ idle)`
+              ? `Cold (${idleLbl}+ idle)`
               : warmthState === 'cooling'
                 ? `Cooling (${remMin}m${remSec}s left)`
                 : (durableTtlS > cliffS && elapsed >= cliffS)
-                  ? `SSD Warm (${idleMin}m idle)`
+                  ? `SSD Warm (${idleLbl} idle)`
                   : `Warm (${remMin}m${remSec}s left)`;
           el.textContent = simpleWarmth;
         }
@@ -2560,7 +2844,12 @@
 
     function renderQuotaPools(m) {
       const row = document.getElementById('quotaRow');
+      const band5h = document.getElementById('quotaBand5h');
+      const band7d = document.getElementById('quotaBand7d');
       const pillsEl = document.getElementById('quotaPills');
+      const weeklyPillsEl = document.getElementById('quotaWeeklyPills');
+      const ratioPillEl = document.getElementById('quotaRatioPill');
+      const anomaliesRowEl = document.getElementById('quotaAnomaliesRow');
       if (!row || !pillsEl) return;
       const raw = m?.quota_pools;
       let items = [];
@@ -2588,53 +2877,242 @@
           return { name: k, pct: v, reset: '' };
         });
       }
-      if (!items.length) {
+      const sg = m?.search_grounding;
+      const sgRateLimited = Boolean(sg && sg.status === 'rate_limited');
+      const has5h = items.length > 0 || sgRateLimited;
+      const weeklyRemRaw = Array.isArray(m?.weekly_remaining_pools) ? m.weekly_remaining_pools : [];
+      const weeklyRaw = Array.isArray(m?.weekly_quota_pools) ? m.weekly_quota_pools : [];
+      const has7d = weeklyRemRaw.length > 0 || weeklyRaw.length > 0;
+
+      if (!has5h && !has7d) {
         row.classList.add('hidden');
+        if (band5h) band5h.classList.add('hidden');
+        if (band7d) band7d.classList.add('hidden');
         pillsEl.innerHTML = '';
+        if (weeklyPillsEl) weeklyPillsEl.innerHTML = '';
+        if (ratioPillEl) {
+          ratioPillEl.classList.add('hidden');
+          ratioPillEl.classList.remove('warn');
+          ratioPillEl.textContent = '';
+          ratioPillEl.removeAttribute('title');
+        }
+        if (anomaliesRowEl) {
+          anomaliesRowEl.classList.add('hidden');
+          anomaliesRowEl.innerHTML = '';
+        }
         return;
       }
-      const calMap = new Map();
-      if (Array.isArray(m?.quota_calibration)) {
-        for (const c of m.quota_calibration) {
-          if (c?.poolName && !calMap.has(c.poolName)) calMap.set(c.poolName, c);
+
+      row.classList.remove('hidden');
+
+      if (has5h) {
+        if (band5h) band5h.classList.remove('hidden');
+        const calMap = new Map();
+        if (Array.isArray(m?.quota_calibration)) {
+          for (const c of m.quota_calibration) {
+            if (c?.poolName && !calMap.has(c.poolName)) calMap.set(c.poolName, c);
+          }
+        }
+        // Last-resort fallback only (mirrors quota_collector.CALIBRATED_POOL_CAPACITY_WT); backend
+        // calibrated_runway / quota_calibration values always win when present.
+        const FALLBACK_POOL_CAPS = { 'Gemini 4': 393309591, Claude: 5004193 };
+        const rw = m?.calibrated_runway;
+        const poolHtml = items.map((it) => {
+          const num = Number(it.pct);
+          const hasNum = it.pct != null && it.pct !== '' && Number.isFinite(num);
+          const cls = !hasNum ? 'info' : num < 20 ? 'err' : num < 50 ? 'warn' : 'ok';
+          const valText = hasNum ? `${num.toFixed(2)}%` : String(it.pct ?? '—');
+          const cal = calMap.get(it.name);
+          const isActivePool = Boolean(rw && FALLBACK_POOL_CAPS[it.name] && Number(rw.poolCapacityWt) === FALLBACK_POOL_CAPS[it.name]);
+          const capWt = (isActivePool ? Number(rw.poolCapacityWt || 0) : 0)
+            || Number(cal?.estimatedPoolCapacityWtTokens || 0)
+            || FALLBACK_POOL_CAPS[it.name]
+            || 0;
+          const remWt = hasNum && capWt ? capWt * (num / 100) : 0;
+          const remModelTok = isActivePool ? Number(rw.remainingModelFreshEq || 0) : remWt;
+          const moodText = !hasNum ? '' : num >= 70 ? ' · Plenty left' : num >= 40 ? ' · Good' : num >= 20 ? ' · Getting low' : ' · Low';
+          const resetShort = formatResetCountdown(it.reset);
+          const tipParts = [formatResetTooltip(it.reset)].filter(Boolean);
+          if (remModelTok > 0) {
+            tipParts.push(`~${(remModelTok / 1e6).toFixed(1)}M weighted tokens left`);
+          }
+          if (capWt) {
+            tipParts.push(`Pool: ${(capWt / 1e6).toFixed(1)}M wt cap`);
+          }
+          if (cal?.estimatedPoolCapacityWtTokens) {
+            tipParts.push(
+              `Passive sample: ${(cal.estimatedPoolCapacityWtTokens / 1e6).toFixed(2)}M wt (${cal.quotaPctPer1MWtTokens}%/1M wt, ${cal.sampleIntervals} intervals)`
+            );
+          }
+          const tipText = tipParts.join(' · ');
+          const title = tipText ? ` title="${esc(tipText)}"` : '';
+          const barPct = hasNum ? Math.max(0, Math.min(100, num)) : 0;
+          const metaParts = [`<strong>${esc(valText)}</strong>`];
+          if (resetShort) metaParts.push(esc(resetShort));
+          return `<div class="quota-item"${title}>
+            <div class="quota-item-top">
+              <span class="quota-item-name">${esc(String(it.name))}</span>
+              <span class="quota-item-meta">${metaParts.join(' · ')}</span>
+            </div>
+            <div class="quota-bar-track" aria-hidden="true"><div class="quota-bar-fill ${cls}" style="width:${barPct.toFixed(1)}%"></div></div>
+          </div>`;
+        }).join('');
+        const sgHitCount = Number(sg?.rate_limited_429 || sg?.consecutive_429 || 0);
+        const sgTip = `Separate from model token pools (1,500 RPD default Paid Tier). ${Number(sg?.calls || 0)} calls, ${Number(sg?.errors || 0)} errors in window.`;
+        const sgHtml = sgRateLimited
+          ? `<span class="chip err" title="${esc(sgTip)}">Search Grounding: 429 Rate Limited (${sgHitCount}x)</span>`
+          : '';
+        pillsEl.innerHTML = poolHtml + sgHtml;
+      } else {
+        if (band5h) band5h.classList.add('hidden');
+        pillsEl.innerHTML = '';
+      }
+
+      if (has7d && weeklyPillsEl) {
+        if (band7d) band7d.classList.remove('hidden');
+        const band7dTitle = document.getElementById('quotaBand7dTitle');
+        if (weeklyRemRaw.length > 0) {
+          if (band7dTitle) band7dTitle.textContent = 'Weekly Quota';
+          const burnMap = new Map();
+          for (const b of weeklyRaw) {
+            const bName = String(b?.poolName || b?.name || '').trim();
+            if (bName) burnMap.set(bName, b);
+          }
+          weeklyPillsEl.innerHTML = weeklyRemRaw.map((w) => {
+            const name = String(w?.poolName || w?.name || 'Pool');
+            const frac = w?.remainingFraction ?? w?.remaining_fraction;
+            const rawPct = w?.remainingPct ?? w?.remaining_pct ?? w?.pct ?? w?.remaining ?? (frac != null ? Number(frac) * 100 : null);
+            const num = Number(rawPct);
+            const hasNum = rawPct != null && rawPct !== '' && Number.isFinite(num);
+            const cls = !hasNum ? 'info' : num < 20 ? 'err' : num < 50 ? 'warn' : 'ok';
+            const valText = hasNum ? `${num.toFixed(2)}%` : '—';
+            const resetIso = w?.resetTimeIso || w?.reset_time_iso || w?.resetTime || '';
+            const resetShort = formatResetCountdown(resetIso);
+            const tipParts = [formatResetTooltip(resetIso)].filter(Boolean);
+            const burn = burnMap.get(name);
+            if (burn) {
+              const bPct = Number(burn?.pctUsed ?? 0);
+              const bPools = Number(burn?.fiveHrPoolsUsed ?? (bPct / 100));
+              const bWt = Number(burn?.weightedBurnTokens || 0);
+              const bTurns = Number(burn?.turns || 0);
+              tipParts.push(`7d local burn: ${bPct.toFixed(1)}% (${bPools.toFixed(1)}× 5h) · ${(bWt / 1e6).toFixed(1)}M wt · ${bTurns.toLocaleString()} turns`);
+            }
+            const tip = tipParts.join(' · ');
+            const titleAttr = tip ? ` title="${esc(tip)}"` : '';
+            const barPct = hasNum ? Math.max(0, Math.min(100, num)) : 0;
+            const metaParts = [`<strong>${esc(valText)}</strong>`];
+            if (resetShort) metaParts.push(esc(resetShort));
+            return `<div class="quota-item"${titleAttr}>
+              <div class="quota-item-top">
+                <span class="quota-item-name">${esc(name)}</span>
+                <span class="quota-item-meta">${metaParts.join(' · ')}</span>
+              </div>
+              <div class="quota-bar-track" aria-hidden="true"><div class="quota-bar-fill ${cls}" style="width:${barPct.toFixed(1)}%"></div></div>
+            </div>`;
+          }).join('');
+        } else {
+          if (band7dTitle) band7dTitle.textContent = 'Weekly Burn';
+          weeklyPillsEl.innerHTML = weeklyRaw.map((w) => {
+            const name = String(w?.poolName || w?.name || 'Pool');
+            const pctUsed = Number(w?.pctUsed ?? 0);
+            const poolsUsed = Number(w?.fiveHrPoolsUsed ?? (pctUsed / 100));
+            const wtBurn = Number(w?.weightedBurnTokens || 0);
+            const turns = Number(w?.turns || 0);
+            const cost = Number(w?.estimatedCostUsd || 0);
+            const winCount = Number(w?.windowCount || 0);
+            const cls = pctUsed >= 1000 ? 'warn' : (pctUsed > 0 || wtBurn > 0) ? 'info' : 'ok';
+            const parts = [];
+            if (pctUsed > 0) {
+              parts.push(`${pctUsed.toFixed(1)}% (${poolsUsed.toFixed(1)}× 5h)`);
+            } else {
+              parts.push('0.0%');
+            }
+            if (wtBurn > 0) {
+              parts.push(`${(wtBurn / 1e6).toFixed(1)}M wt`);
+            } else {
+              parts.push(`${turns.toLocaleString()}t`);
+            }
+            const tip = `7d cumulative usage across ${winCount} 5h window(s): ${pctUsed.toFixed(2)}% (${poolsUsed.toFixed(2)}× 5h pool) · ${(wtBurn / 1e6).toFixed(1)}M weighted tokens · ${turns.toLocaleString()} turns · ~$${cost.toFixed(2)}.`;
+            return `<span class="chip ${cls}" title="${esc(tip)}">${esc(name)}: ${esc(parts.join(' · '))}</span>`;
+          }).join('');
+        }
+      } else {
+        if (band7d) band7d.classList.add('hidden');
+        if (weeklyPillsEl) weeklyPillsEl.innerHTML = '';
+      }
+
+      const topAnom = (m?.quota_anomalies && typeof m.quota_anomalies === 'object') ? m.quota_anomalies : null;
+      const poolSources = [...weeklyRaw, ...weeklyRemRaw];
+      let obsRatio = Number.isFinite(Number(topAnom?.weekly_to_5h_ratio)) && topAnom?.weekly_to_5h_ratio != null
+        ? Number(topAnom.weekly_to_5h_ratio)
+        : null;
+      let poolCompAlert = Boolean(topAnom?.pool_compression_alert);
+      const compDetails = topAnom?.pool_compression_detail ? [String(topAnom.pool_compression_detail)] : [];
+      let idleDrainAlert = Boolean(topAnom?.idle_drain_detected);
+      const idleDetails = topAnom?.idle_drain_detail ? [String(topAnom.idle_drain_detail)] : [];
+
+      for (const p of poolSources) {
+        if (!p || typeof p !== 'object') continue;
+        if (p.weekly_to_5h_ratio != null && Number.isFinite(Number(p.weekly_to_5h_ratio))) {
+          const rVal = Number(p.weekly_to_5h_ratio);
+          if (obsRatio == null || (p.pool_compression_alert && (!poolCompAlert || rVal < obsRatio))) {
+            obsRatio = rVal;
+          }
+        }
+        if (p.pool_compression_alert) {
+          poolCompAlert = true;
+          if (p.pool_compression_detail && !compDetails.includes(String(p.pool_compression_detail))) {
+            compDetails.push(String(p.pool_compression_detail));
+          }
+        }
+        if (p.idle_drain_detected) {
+          idleDrainAlert = true;
+          if (p.idle_drain_detail && !idleDetails.includes(String(p.idle_drain_detail))) {
+            idleDetails.push(String(p.idle_drain_detail));
+          }
         }
       }
-      // Last-resort fallback only (mirrors quota_collector.CALIBRATED_POOL_CAPACITY_WT); backend
-      // calibrated_runway / quota_calibration values always win when present.
-      const FALLBACK_POOL_CAPS = { 'Gemini 4': 393309591, Claude: 5004193 };
-      const rw = m?.calibrated_runway;
-      row.classList.remove('hidden');
-      pillsEl.innerHTML = items.map((it) => {
-        const num = Number(it.pct);
-        const hasNum = it.pct != null && it.pct !== '' && Number.isFinite(num);
-        const cls = !hasNum ? 'info' : num < 20 ? 'err' : num < 50 ? 'warn' : 'ok';
-        const valText = hasNum ? `${num.toFixed(2)}%` : String(it.pct ?? '—');
-        const cal = calMap.get(it.name);
-        const isActivePool = Boolean(rw && FALLBACK_POOL_CAPS[it.name] && Number(rw.poolCapacityWt) === FALLBACK_POOL_CAPS[it.name]);
-        const capWt = (isActivePool ? Number(rw.poolCapacityWt || 0) : 0)
-          || Number(cal?.estimatedPoolCapacityWtTokens || 0)
-          || FALLBACK_POOL_CAPS[it.name]
-          || 0;
-        const remWt = hasNum && capWt ? capWt * (num / 100) : 0;
-        const remModelTok = isActivePool ? Number(rw.remainingModelFreshEq || 0) : remWt;
-        const moodText = !hasNum ? '' : num >= 70 ? ' · Plenty left' : num >= 40 ? ' · Good' : num >= 20 ? ' · Getting low' : ' · Low';
-        const resetShort = formatResetCountdown(it.reset);
-        const tipParts = [formatResetTooltip(it.reset)].filter(Boolean);
-        if (remModelTok > 0) {
-          tipParts.push(`~${(remModelTok / 1e6).toFixed(1)}M weighted tokens left`);
+
+      if (ratioPillEl) {
+        if (obsRatio != null && obsRatio > 0) {
+          ratioPillEl.textContent = `${obsRatio.toFixed(1)}× 5h`;
+          ratioPillEl.classList.remove('hidden');
+          ratioPillEl.classList.toggle('warn', poolCompAlert);
+          const ratioTip = compDetails.length
+            ? compDetails.join(' · ')
+            : `Observed weekly-to-5h drain ratio: ${obsRatio.toFixed(2)}×`;
+          ratioPillEl.setAttribute('title', ratioTip);
+        } else {
+          ratioPillEl.classList.add('hidden');
+          ratioPillEl.classList.remove('warn');
+          ratioPillEl.textContent = '';
+          ratioPillEl.removeAttribute('title');
         }
-        if (capWt) {
-          tipParts.push(`Pool: ${(capWt / 1e6).toFixed(1)}M wt cap`);
-        }
-        if (cal?.estimatedPoolCapacityWtTokens) {
-          tipParts.push(
-            `Passive sample: ${(cal.estimatedPoolCapacityWtTokens / 1e6).toFixed(2)}M wt (${cal.quotaPctPer1MWtTokens}%/1M wt, ${cal.sampleIntervals} intervals)`
+      }
+
+      if (anomaliesRowEl) {
+        const anomalyChips = [];
+        if (poolCompAlert) {
+          const ratioSuffix = obsRatio != null ? ` (${obsRatio.toFixed(1)}×)` : '';
+          const tip = compDetails.join(' · ') || 'Weekly pool appears compressed relative to 5h window (<=5.0x).';
+          anomalyChips.push(
+            `<span class="chip warn" data-anomaly="pool_compression_alert" title="${esc(tip)}">Pool Compressed${esc(ratioSuffix)}</span>`
           );
         }
-        const tipText = tipParts.join(' · ');
-        const title = tipText ? ` title="${esc(tipText)}"` : '';
-        return `<span class="chip ${cls}"${title}>${esc(String(it.name))}: ${esc(valText)}${esc(moodText)}${resetShort ? ` · ${esc(resetShort)}` : ''}</span>`;
-      }).join('');
+        if (idleDrainAlert) {
+          const tip = idleDetails.join(' · ') || 'Quota dropped >=2% with 0 local turns.';
+          anomalyChips.push(
+            `<span class="chip warn" data-anomaly="idle_drain_detected" title="${esc(tip)}">Idle Drain Detected</span>`
+          );
+        }
+        if (anomalyChips.length > 0) {
+          anomaliesRowEl.innerHTML = anomalyChips.join('');
+          anomaliesRowEl.classList.remove('hidden');
+        } else {
+          anomaliesRowEl.innerHTML = '';
+          anomaliesRowEl.classList.add('hidden');
+        }
+      }
     }
 
     function getBreakdownBuckets(bd) {
@@ -2763,7 +3241,7 @@
         if (ttlFillEl) { ttlFillEl.style.width = '0%'; ttlFillEl.className = 'ttl-bar-fill'; }
         document.getElementById('sessionCost').textContent = '$0.0000';
         const savingsChipEl = document.getElementById('savingsChip');
-        savingsChipEl.textContent = 'Saved $0.0000';
+        savingsChipEl.textContent = 'Saved $0.00';
         savingsChipEl.title = '';
         document.getElementById('turnCostSub').textContent = 'Last: $0.0000';
         document.getElementById('turnCostSub').title = '';
@@ -2776,7 +3254,7 @@
         const valueHeroEl = document.getElementById('valueHero');
         if (valueHeroEl) valueHeroEl.hidden = true;
         const healthStripEl = document.getElementById('healthSummaryStrip');
-        if (healthStripEl) { healthStripEl.hidden = true; healthStripEl.textContent = ''; }
+        if (healthStripEl) { healthStripEl.hidden = true; healthStripEl.textContent = ''; delete healthStripEl.dataset.html; }
         const whyCardEl = document.getElementById('whyChangedCard');
         if (whyCardEl) whyCardEl.hidden = true;
         const whyActionsEl = document.getElementById('whyChangedActions');
@@ -2806,7 +3284,7 @@
 
       const rawModel = m.model || 'Unknown model';
       const prettyModel = rawModel.includes('-')
-        ? rawModel.replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
+        ? rawModel.replace(/(^|-)(\d)-(\d)(?=-|$)/g, '$1$2.$3').replace(/-/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
         : rawModel;
       const mismatchNote = m.model_mismatch_detected && m.selected_model_ui
         ? ` · UI: ${m.selected_model_ui} -> ${rawModel}`
@@ -2946,14 +3424,20 @@
         const blockTxt = blocksCnt > 0 ? ` · ${blocksCnt} bloated call${blocksCnt === 1 ? '' : 's'} blocked` : '';
         const extraPct = Math.max(0, (qReachHero - 1) * 100);
         const extraPctStr = extraPct >= 100 ? extraPct.toFixed(0) : extraPct.toFixed(1);
+        const writeSurcharge = scope === 'session' ? Number(m.session_cache_write_surcharge_usd || 0) : 0;
+        const netSavedHero = scope === 'session' ? Math.max(0, savedHero - writeSurcharge) : savedHero;
+        const discardCnt = scope === 'session' ? Number(m.cache_discard_count || 0) : 0;
+        const discardTxt = discardCnt > 0 ? ` · ${discardCnt} cache wipe${discardCnt === 1 ? '' : 's'}` : '';
         document.getElementById('valueHeroHeadline').textContent = qReachHero >= 1.05
-          ? `${qReachHero.toFixed(2)}x Cache Efficiency · Saved ${fmtUsd(savedHero)}`
-          : `Saved ${fmtUsd(savedHero)} so far`;
+          ? `${qReachHero.toFixed(2)}x Cache Efficiency`
+          : `Cache Warming Up`;
         document.getElementById('valueHeroSub').textContent = qReachHero >= 1.05
-          ? `KV prompt-cache reuse is delivering ${qReachHero.toFixed(2)}x API-equivalent reach vs uncached${scopeNote}${blockTxt}.`
-          : `KV prompt cache is warming up — reply within ~${Math.max(1, Math.round(Number(m.cache_ttl_cliff_s || 300) / 60))} min to keep cache warm${scopeNote}${blockTxt}.`;
+          ? `KV cache reuse vs uncached${scopeNote}${blockTxt}${discardTxt}.`
+          : `Reply within ~${Math.max(1, Math.round(Number(m.cache_ttl_cliff_s || 300) / 60))} min to keep cache warm${scopeNote}${blockTxt}${discardTxt}.`;
         const badgeEl = document.getElementById('valueHeroBadge');
-        badgeEl.textContent = qReachHero >= 1.05 ? `${qReachHero.toFixed(1)}x vs uncached` : 'Warming up';
+        badgeEl.textContent = writeSurcharge > 0
+          ? `Net Saved ${fmtUsd(netSavedHero)} (-${fmtUsd(writeSurcharge)} 1.25x write)`
+          : `Saved ${fmtUsd(savedHero)}`;
         valueHero.hidden = false;
       }
       const healthStrip = document.getElementById('healthSummaryStrip');
@@ -2962,20 +3446,27 @@
         const reachTxt = qReach >= 1.05 ? `${qReach.toFixed(1)}x plan reach` : 'Building cache savings';
         if (ctx >= warnTok && !pendingTurn) {
           healthStrip.className = 'health-strip warn';
-          healthStrip.innerHTML = `<span>Action needed: Chat is ${pct}% full — start a Clean Handoff to stay cheap.</span>`
+          const stripHtml = `<span>Action needed: Chat is ${pct}% full — start a Clean Handoff to stay cheap.</span>`
             + '<div class="alert-actions">'
             + '<button type="button" class="alert-action-btn" id="stripHandoffBtn">Start Clean Handoff</button>'
             + '<button type="button" class="alert-action-btn" id="stripCompactBtn">Copy /compact</button>'
             + '</div>';
-          document.getElementById('stripHandoffBtn')?.addEventListener('click', () => document.getElementById('handoffBtn')?.click());
-          document.getElementById('stripCompactBtn')?.addEventListener('click', () => copyCompactCommand());
+          // Only rebuild when the text changes so a focused button survives the 6s poll.
+          if (healthStrip.dataset.html !== stripHtml || !document.getElementById('stripHandoffBtn')) {
+            healthStrip.innerHTML = stripHtml;
+            healthStrip.dataset.html = stripHtml;
+            document.getElementById('stripHandoffBtn')?.addEventListener('click', () => document.getElementById('handoffBtn')?.click());
+            document.getElementById('stripCompactBtn')?.addEventListener('click', () => copyCompactCommand());
+          }
           healthStrip.hidden = false;
         } else if (Number(m.zero_cache_streak || 0) >= 2) {
           healthStrip.className = 'health-strip warn';
+          delete healthStrip.dataset.html;
           healthStrip.textContent = `Cache cold (${m.zero_cache_streak} misses) — keep replies closer together to save 95%.`;
           healthStrip.hidden = false;
         } else {
           healthStrip.className = 'health-strip ok';
+          delete healthStrip.dataset.html;
           healthStrip.textContent = `Healthy — ${reachTxt}${repliesNote}`;
           healthStrip.hidden = Boolean(valueHero && !valueHero.hidden);
         }
@@ -3011,8 +3502,8 @@
       const sessPenalty = Number(m.session_cold_cache_penalty_usd || 0);
       const savingsChipEl = document.getElementById('savingsChip');
       const qMult = Number(m.quota_reach_multiplier || 1.0);
-      const qTag = qMult >= 1.05 ? ` · ${qMult.toFixed(1)}x reach` : '';
-      savingsChipEl.textContent = `Saved ${fmtUsd(m.session_cache_savings_usd)}${qTag}`;
+      const savedNum = Number(m.session_cache_savings_usd || 0);
+      savingsChipEl.textContent = `Saved $${savedNum >= 1 ? savedNum.toFixed(2) : savedNum.toFixed(2)}`;
       savingsChipEl.title = qMult >= 1.05
         ? `Caching stretches quota ${qMult.toFixed(2)}x (+${Math.round((qMult - 1) * 100)}% more tasks vs uncached)`
         : 'No net quota multiplier yet';
@@ -3051,7 +3542,7 @@
         const firstCtx = Number(postCompactTurns[0].total_context_tokens || 0);
         const lastCtx = Number(postCompactTurns[postCompactTurns.length - 1].total_context_tokens || 0);
         const avgGrowth = Math.max(0, Math.round((lastCtx - firstCtx) / (postCompactTurns.length - 1)));
-        document.getElementById('burnRate').textContent = `+${avgGrowth.toLocaleString()} tok/turn`;
+        document.getElementById('burnRate').innerHTML = `+${avgGrowth.toLocaleString()}<span class="kpi-unit"> tok/turn</span>`;
         if (avgGrowth > 0) {
           // Backend estimate (median recent deltas vs effective compaction mark) wins; local is a fallback.
           const leftTotal = backendRepliesLeft != null ? backendRepliesLeft : Math.max(0, Math.floor((ceiling - ctx) / avgGrowth));
@@ -3079,8 +3570,8 @@
       const tpsNum = m.latest_tps ?? m.avg_tps;
       const ttftNum = m.latest_ttft_s ?? m.avg_ttft_s;
       const perfParts = [];
-      if (tpsNum != null) perfParts.push(`${tpsNum} tok/s`);
-      if (ttftNum != null) {
+      if (tpsNum != null && Number.isFinite(Number(tpsNum))) perfParts.push(`${Number(tpsNum).toFixed(1)} tok/s`);
+      if (ttftNum != null && Number.isFinite(Number(ttftNum))) {
         const avgTtftNote = m.avg_ttft_s != null && m.latest_ttft_s != null ? ` (avg ${Number(m.avg_ttft_s).toFixed(2)}s)` : '';
         perfParts.push(`${Number(ttftNum).toFixed(2)}s wait${avgTtftNote}`);
       }
@@ -3146,7 +3637,7 @@
           const parts = [];
           const srvs = Array.isArray(m.mcp_server_breakdown) ? m.mcp_server_breakdown : [];
           if (srvs.length) {
-            parts.push(`<span>MCP: ${srvs.map((s) => `${esc(s.name)} ${(s.tokens / 1000).toFixed(1)}K`).join(' · ')}</span>`);
+            parts.push(`<span>MCP: ${srvs.map((s) => `${esc(s.name || 'unknown')} ${(safeNum(s.tokens, 0) / 1000).toFixed(1)}K`).join(' · ')}</span>`);
           }
           const rot = m.context_rot;
           if (rot && typeof rot === 'object') {
@@ -3219,7 +3710,7 @@
               renderAll();
               const row = document.querySelector(`#turnsBody tr.turn-row[data-turn="${chosenTurn}"]`);
               if (row) {
-                row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                row.scrollIntoView({ behavior: scrollBehavior(), block: 'center' });
                 row.classList.add('highlight-flash');
                 setTimeout(() => row.classList.remove('highlight-flash'), 1600);
               }
@@ -3228,10 +3719,11 @@
         });
       }
       const rawAlerts = Array.isArray(m.alerts) ? [...m.alerts] : [];
-      if (m.small_delta_rebill && m.small_delta_advisory && !rawAlerts.some((x) => String(x).includes('Small turn delta'))) {
+      const whyKind = String(m.why_changed?.kind || '');
+      const suppressSmallDeltaInSimple = !state.proMode && whyKind === 'cache_reset';
+      if (m.small_delta_rebill && m.small_delta_advisory && !suppressSmallDeltaInSimple && !rawAlerts.some((x) => String(x).includes('Small turn delta'))) {
         rawAlerts.push(m.small_delta_advisory);
       }
-      const whyKind = String(m.why_changed?.kind || '');
       const alerts = rawAlerts.filter((a) => {
         const msg = String(a);
         if ((whyKind === 'cooldown' || whyKind === 'cache_reset') && /^Inter-turn gap was/i.test(msg)) {
@@ -3258,39 +3750,58 @@
         </div>`
         : '';
       const renderAlertCard = (a) => {
-        const isUrgent = /^(URGENT|CRITICAL|Runaway-loop|Identical tool-call|Prefix invalidation|Interrupted subagent|Model mismatch)/i.test(a) || /(30m idle|interrupted subagent|model mismatch|prefix invalidation)/i.test(a);
-        const isHandoff = /(ceiling|compact|urgently|token budget|\/compact|120k|140k|160k|512k)/i.test(a);
-        const turnMatch = String(a).match(/#(\d+)/);
-        const isWarmSsdAlert = /^Warm SSD restore/i.test(a);
-        const isTurnJump = !isWarmSsdAlert && /(spike|miss|loop|ttl|gap|invalidation|rebill|identical|small turn delta)/i.test(a);
+        const msg = String(a);
+        const isUrgent = /^(URGENT|CRITICAL|Runaway-loop|Identical tool-call|Prefix invalidation|Cache-discard storm|Late compaction risk|Interrupted subagent|Model mismatch)/i.test(msg) || /(30m idle|interrupted subagent|model mismatch|prefix invalidation|cache-discard storm|shutting down|deprecated)/i.test(msg);
+        const isHandoff = /(ceiling|compact|urgently|token budget|\/compact|120k|140k|160k|512k)/i.test(msg);
+        const turnMatch = msg.match(/#(\d+)/);
+        const isWarmSsdAlert = /^Warm SSD restore/i.test(msg);
+        const isTurnJump = !isWarmSsdAlert && /(spike|miss|loop|ttl|gap|invalidation|rebill|identical|small turn delta)/i.test(msg);
         const turnAttr = turnMatch ? ` data-turn="${turnMatch[1]}"` : '';
         const actionBtn = isHandoff
           ? `<div class="alert-actions"><button type="button" class="alert-action-btn" data-action="handoff">Prepare Handoff</button><button type="button" class="alert-action-btn" data-action="copy-compact">Copy /compact</button></div>`
           : isTurnJump
             ? `<button type="button" class="alert-action-btn" data-action="jump-turn"${turnAttr}>Jump to Turn</button>`
             : '';
+        const deltaMatch = msg.match(/Small turn delta \(\+([\d,]+) tokens < ([\d,]+)\)/i);
+        const bodyHtml = deltaMatch
+          ? `<div class="alert-banner-text">
+               <span class="alert-banner-title">Short turn missed cache (+${esc(deltaMatch[1])} &lt; ${esc(deltaMatch[2])} tok)</span>
+               <span class="alert-banner-sub">Gemini 4 caches in ~2K-token blocks; small follow-ups may bill uncached until a larger turn re-warms the prefix.</span>
+             </div>`
+          : `<span>${esc(msg)}</span>`;
+        const footerHtml = actionBtn ? `<div class="alert-banner-footer">${actionBtn}</div>` : '';
         return `<div class="alert-banner ${isUrgent ? 'urgent' : ''}">
           <div class="alert-banner-main">
             <svg width="18" height="18" viewBox="0 -960 960 960" fill="currentColor" style="flex-shrink:0;margin-top:2px"><path d="m40-120 440-760 440 760H40Zm138-80h604L480-720 178-200Zm302-40q17 0 28.5-11.5T520-280q0-17-11.5-28.5T480-320q-17 0-28.5 11.5T440-280q0 17 11.5 28.5T480-240Zm-40-120h80v-200h-80v200Z"/></svg>
-            <span>${esc(a)}</span>
+            ${bodyHtml}
           </div>
-          ${actionBtn}
+          ${footerHtml}
         </div>`;
       };
       const showAllAlerts = Boolean(state.showAllAlerts);
-      const visibleAlerts = showAllAlerts ? alerts : alerts.slice(0, 1);
+      const priorityAlerts = alerts.filter((a) => /(cache-discard storm|plan\/execute|shutting down|deprecated|late compaction risk)/i.test(String(a)));
+      const collapsedVisible = priorityAlerts.length ? Array.from(new Set([alerts[0], ...priorityAlerts])).filter(Boolean) : alerts.slice(0, 1);
+      const visibleAlerts = showAllAlerts ? alerts : collapsedVisible;
       const moreCount = Math.max(0, alerts.length - visibleAlerts.length);
-      const toggleAlertsHtml = alerts.length > 1
+      const toggleAlertsHtml = (moreCount > 0 || (showAllAlerts && alerts.length > collapsedVisible.length))
         ? `<button type="button" class="alert-action-btn" id="toggleAlertsBtn" style="align-self:flex-start;margin-top:2px">${showAllAlerts ? 'Show fewer alerts' : `Show ${moreCount} more alert${moreCount === 1 ? '' : 's'}`}</button>`
         : '';
       const fp = m?.best_fork_point && typeof m.best_fork_point === 'object' ? m.best_fork_point : null;
-      const forkHtml = fp && Number(fp.turn || 0) > 0
-        ? `<div class="alert-banner">
-            <div class="alert-banner-main">
-              <svg width="18" height="18" viewBox="0 -960 960 960" fill="currentColor" style="flex-shrink:0;margin-top:2px"><path d="M240-160q-50 0-85-35t-35-85q0-39 22.5-69.5T200-392v-176q-35-12-57.5-42.5T120-680q0-50 35-85t85-35q50 0 85 35t35 85q0 39-22.5 69.5T280-568v88h320q33 0 56.5-23.5T680-560v-8q-35-12-57.5-42.5T600-680q0-50 35-85t85-35q50 0 85 35t35 85q0 39-22.5 69.5T760-568v8q0 66-47 113t-113 47H280v88q35 12 57.5 42.5T360-280q0 50-35 85t-85 35Zm0-480q17 0 28.5-11.5T280-680q0-17-11.5-28.5T240-720q-17 0-28.5 11.5T200-680q0 17 11.5 28.5T240-640Zm480 0q17 0 28.5-11.5T760-680q0-17-11.5-28.5T720-720q-17 0-28.5 11.5T680-680q0 17 11.5 28.5T720-640ZM240-240q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240Z"/></svg>
-              <span>Best fork point: Turn #${Number(fp.turn)} (${Number(fp.total_context_tokens || 0).toLocaleString()} tok, ${Number(fp.cache_hit_pct || 0).toFixed(0)}% cache) — ${esc(fp.reason || 'last healthy turn')}</span>
+      const fpTurn = fp ? Number(fp.turn || 0) : 0;
+      const forkHtml = fp && fpTurn > 0
+        ? `<div class="fork-point-card">
+            <div class="fork-point-head">
+              <span class="fork-point-title">
+                <svg width="18" height="18" viewBox="0 -960 960 960" fill="var(--md-sys-color-primary)" style="flex-shrink:0"><path d="M240-160q-50 0-85-35t-35-85q0-39 22.5-69.5T200-392v-176q-35-12-57.5-42.5T120-680q0-50 35-85t85-35q50 0 85 35t35 85q0 39-22.5 69.5T280-568v88h320q33 0 56.5-23.5T680-560v-8q-35-12-57.5-42.5T600-680q0-50 35-85t85-35q50 0 85 35t35 85q0 39-22.5 69.5T760-568v8q0 66-47 113t-113 47H280v88q35 12 57.5 42.5T360-280q0 50-35 85t-85 35Zm0-480q17 0 28.5-11.5T280-680q0-17-11.5-28.5T240-720q-17 0-28.5 11.5T200-680q0 17 11.5 28.5T240-640Zm480 0q17 0 28.5-11.5T760-680q0-17-11.5-28.5T720-720q-17 0-28.5 11.5T680-680q0 17 11.5 28.5T720-640ZM240-240q17 0 28.5-11.5T280-280q0-17-11.5-28.5T240-320q-17 0-28.5 11.5T200-280q0 17 11.5 28.5T240-240Z"/></svg>
+                <span>Clean checkpoint: Turn #${fpTurn}</span>
+              </span>
+              <span class="fork-point-meta mono">${Number(fp.total_context_tokens || 0).toLocaleString()} tok · ${Number(fp.cache_hit_pct || 0).toFixed(0)}% cache</span>
             </div>
-            <button type="button" class="alert-action-btn" data-action="jump-turn" data-turn="${Number(fp.turn)}">Inspect Turn #${Number(fp.turn)}</button>
+            <div class="fork-point-sub">Last healthy turn before cache or context degradation.</div>
+            <div class="fork-point-actions">
+              <button type="button" class="alert-action-btn" data-action="jump-turn" data-turn="${fpTurn}">Inspect Turn #${fpTurn}</button>
+              <button type="button" class="alert-action-btn primary" data-action="handoff">Start Clean Handoff</button>
+            </div>
           </div>`
         : '';
       setAlertsHtml(degradedHtml + visibleAlerts.map(renderAlertCard).join('') + forkHtml + toggleAlertsHtml);
@@ -3307,11 +3818,26 @@
       const crumb = document.getElementById('parentCrumb');
       if (!crumb) return;
       const depth = state.sessionStack.length;
-      const showCrumb = depth > 0;
+      const forkedFrom = String(state.metrics?.forked_from || '');
+      const showCrumb = depth > 0 || Boolean(forkedFrom);
       crumb.classList.toggle('hidden', !showCrumb);
       if (!showCrumb) return;
       const lbl = document.getElementById('parentCrumbLabel');
       const backBtn = document.getElementById('backToParentBtn');
+      if (depth === 0 && forkedFrom) {
+        if (lbl) {
+          lbl.textContent = `Forked from ${forkedFrom.slice(0, 8)}`;
+          lbl.title = `Forked from ${forkedFrom}`;
+        }
+        if (backBtn) {
+          backBtn.textContent = 'View Parent';
+          backBtn.dataset.forkedFrom = forkedFrom;
+        }
+        return;
+      }
+      if (backBtn) {
+        delete backBtn.dataset.forkedFrom;
+      }
       const trail = state.sessionStack.map((s) => s.label).join(' › ');
       const curLbl = activeTitle || (activeId ? activeId.slice(0, 8) : 'worker');
       if (lbl) {
@@ -3319,6 +3845,7 @@
         lbl.title = `${trail} › ${curLbl}`;
       }
       if (backBtn) {
+        backBtn.onclick = null;
         backBtn.textContent = depth > 1 ? `← Back (${depth})` : '← Back to Parent';
       }
     }
@@ -3341,7 +3868,7 @@
         const calls = Number(x.calls || 1);
         return `<div class="eater-row" title="${esc(x.label)} (${calls}x)">
           <span class="eater-label mono">${esc(x.label)}</span>
-          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
             <div class="eater-bar-wrap"><div class="eater-bar-fill" style="width:${pct}%"></div></div>
             <span class="mono muted" style="min-width:52px;text-align:right;">~${tok.toLocaleString()}t</span>
           </div>
@@ -3518,8 +4045,8 @@
         const ctxTok = Number(s.latest_context_tokens || 0);
         const ctxStr = turns > 0 ? ctxTok.toLocaleString() : '—';
         const hitStr = turns > 0 ? `${Number(s.cache_hit_pct || 0).toFixed(1)}%` : '—';
-        const ageSec = s.last_active_age_s != null ? Number(s.last_active_age_s) : null;
-        const ageStr = ageSec == null ? '' : (ageSec < 60 ? `${ageSec}s ago` : `${Math.round(ageSec / 60)}m ago`);
+        const ageSec = s.last_active_age_s != null && Number.isFinite(Number(s.last_active_age_s)) ? Math.max(0, Math.round(Number(s.last_active_age_s))) : null;
+        const ageStr = ageSec == null ? '' : (ageSec < 60 ? `${ageSec}s ago` : `${fmtIdle(ageSec)} ago`);
         const tipParts = [
           String(s.conversation_id || ''),
           s.role ? `role=${s.role}` : '',
@@ -3742,7 +4269,7 @@
         state.expandedTurn = turnNum;
         renderTurns();
         const row = document.querySelector(`tr.turn-row[data-turn="${turnNum}"]`);
-        if (row) row.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (row) row.scrollIntoView({ behavior: scrollBehavior(), block: 'nearest' });
       };
       svg.querySelectorAll('.chart-hit').forEach((el) => {
         const idx = Number(el.dataset.idx);
@@ -3914,8 +4441,8 @@
       if (stEl) {
         const parts = [];
         if (state.storage?.found) {
-          const areas = (state.storage.areas || []).map((a) => `${a.name} ${a.mb}MB`).join(' · ');
-          parts.push(`Storage: ${state.storage.total_mb}MB (${areas})`);
+          const areas = (state.storage.areas || []).map((a) => `${a.name || '?'} ${safeNum(a.mb, 0).toLocaleString()}MB`).join(' · ');
+          parts.push(`Storage: ${safeNum(state.storage.total_mb, 0).toLocaleString()}MB${areas ? ` (${areas})` : ''}`);
         }
         if (state.ruleBloat && Number(state.ruleBloat.total_chars || 0) > 0) {
           const rc = Number(state.ruleBloat.total_chars);
@@ -4007,12 +4534,12 @@
         const catParts = Object.entries(pctMap)
           .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0))
           .slice(0, 4)
-          .map(([k, p]) => `<span class="chip neutral">${esc(k)}: ${Number(p).toFixed(0)}% (${Number(secMap[k] || 0)}s)</span>`);
+          .map(([k, p]) => `<span class="chip neutral">${esc(k)}: ${safeNum(p, 0).toFixed(0)}% (${esc(fmtSecs(secMap[k]))})</span>`);
         const slowCalls = Array.isArray(lat.slow_tool_calls) ? lat.slow_tool_calls : [];
         const timeouts = Number(lat.timeouts || 0);
         blocks.push(
-          `<div class="diag-chips" style="margin-bottom:6px">
-            <span class="chip info">Wall: ${wallS}s</span>
+          `<div class="diag-chips" style="margin-bottom:8px">
+            <span class="chip info">Wall: ${esc(fmtSecs(wallS))}</span>
             ${timeouts > 0 ? `<span class="chip err">${timeouts} timeout${timeouts === 1 ? '' : 's'}</span>` : ''}
             ${slowCalls.length > 0 ? `<span class="chip warn">${slowCalls.length} slow tool call${slowCalls.length === 1 ? '' : 's'}</span>` : ''}
             ${catParts.join('')}
@@ -4024,15 +4551,15 @@
           const domCls = dom === 'prefill' ? 'warn' : (dom === 'decode' ? 'info' : 'ok');
           const profChips = [`<span class="chip ${domCls}">Bottleneck: ${esc(dom)}</span>`];
           if (Number(prof.prefill_bound_turns || 0) > 0) {
-            profChips.push(`<span class="chip warn">Prefill-bound: ${Number(prof.prefill_bound_turns)} (${Number(prof.prefill_bound_s || 0)}s)</span>`);
+            profChips.push(`<span class="chip warn">Prefill-bound: ${Number(prof.prefill_bound_turns)} (${esc(fmtSecs(prof.prefill_bound_s))})</span>`);
           }
           if (Number(prof.decode_bound_turns || 0) > 0) {
-            profChips.push(`<span class="chip info">Decode-bound: ${Number(prof.decode_bound_turns)} (${Number(prof.decode_bound_s || 0)}s)</span>`);
+            profChips.push(`<span class="chip info">Decode-bound: ${Number(prof.decode_bound_turns)} (${esc(fmtSecs(prof.decode_bound_s))})</span>`);
           }
           if (Number(prof.rehydration_hits || 0) > 0) {
             profChips.push(`<span class="chip neutral">Tiered rehydration: ${Number(prof.rehydration_hits)}</span>`);
           }
-          blocks.push(`<div class="diag-chips" style="margin-bottom:6px">${profChips.join('')}</div>`);
+          blocks.push(`<div class="diag-chips" style="margin-bottom:8px">${profChips.join('')}</div>`);
         }
         const measured = Array.isArray(lat.measured_tool_timings) ? lat.measured_tool_timings : [];
         if (measured.length) {
@@ -4053,7 +4580,7 @@
             .slice(0, 6)
             .map(([tool, agg]) => `<span class="chip ${agg.max >= 30000 ? 'warn' : 'neutral'}" title="${esc(tool)}: ${agg.n} call${agg.n === 1 ? '' : 's'}, max ${esc(fmtMs(agg.max))}">${esc(tool)}: avg ${esc(fmtMs(agg.total / agg.n))} ×${agg.n}</span>`);
           if (toolChips.length) {
-            blocks.push(`<div class="diag-chips" style="margin-bottom:6px"><span class="chip info">Measured tool time</span>${toolChips.join('')}</div>`);
+            blocks.push(`<div class="diag-chips" style="margin-bottom:8px"><span class="chip info">Measured tool time</span>${toolChips.join('')}</div>`);
           }
         }
       }
@@ -4062,7 +4589,7 @@
         const rates = er.rates && typeof er.rates === 'object' ? er.rates : {};
         const entries = Object.entries(rates).sort((a, b) => Number(b[1]?.per100 || 0) - Number(a[1]?.per100 || 0));
         const recHtml = er.recommended
-          ? `<div class="diag-chips" style="margin-bottom:6px"><span class="chip ok">Lowest 503 rate: ${esc(er.recommended)}</span></div>`
+          ? `<div class="diag-chips" style="margin-bottom:8px"><span class="chip ok">Lowest 503 rate: ${esc(er.recommended)}</span></div>`
           : '';
         if (entries.length) {
           const rowsHtml = entries.slice(0, 6).map(([model, info]) => {
@@ -4157,6 +4684,10 @@
     let pendingForceRefresh = false;
     let refreshSeq = 0;
     let bgRefreshFailures = 0;
+    // Background polls back off exponentially after failures (6s -> 12s -> 24s -> 48s -> 60s cap)
+    // so a dead MCP transport / sidecar is not hammered every 6s; manual refreshes always run.
+    let nextPollAt = 0;
+    let lastRenderErr = '';
     async function refresh(opts = false) {
       const activeConvId = state.followLatest ? (state.metrics?.conversation_id || '') : state.conversationId;
       if (state._lastLatencyConvId !== activeConvId) {
@@ -4166,6 +4697,7 @@
       const force = typeof opts === 'object' && opts !== null ? Boolean(opts.force) : Boolean(opts);
       if (!hasHost) return;
       if (document.hidden && !force) return;
+      if (!force && bgRefreshFailures > 0 && Date.now() < nextPollAt) return;
       if (inFlightRefresh) {
         if (force) pendingForceRefresh = true;
         return;
@@ -4189,20 +4721,35 @@
         if (toolErr) throw new Error(toolErr);
         if (res?.structuredContent) {
           bgRefreshFailures = 0;
+          nextPollAt = 0;
           if (res.structuredContent.unchanged && force) {
             showSnackbar('Up to date');
           } else {
-            applyDashboard(res.structuredContent);
+            try {
+              applyDashboard(res.structuredContent);
+              lastRenderErr = '';
+            } catch (renderErr) {
+              // A render bug must not masquerade as a dead connection (or be swallowed silently).
+              const msg = String(renderErr?.message || renderErr);
+              console.error('[agy-scope] render failed', renderErr);
+              if (msg !== lastRenderErr || force) showSnackbar('Display error: ' + msg);
+              lastRenderErr = msg;
+            }
           }
         }
       } catch (err) {
         if (seq !== refreshSeq || pendingForceRefresh) return;
         bgRefreshFailures += 1;
+        const backoffMs = Math.min(60000, 6000 * (2 ** Math.min(4, bgRefreshFailures - 1)));
+        nextPollAt = Date.now() + backoffMs;
+        console.warn('[agy-scope] refresh failed', err);
         if (!state.metrics) {
           document.getElementById('modelSub').textContent = 'Telemetry unavailable — click Refresh to retry';
+        } else if (bgRefreshFailures >= 2) {
+          document.getElementById('modelSub').textContent = `Disconnected / stale (${bgRefreshFailures} failed polls, retry in ${Math.round(backoffMs / 1000)}s) — click Refresh`;
         }
         if (force || !state.metrics || bgRefreshFailures >= 2) {
-          showSnackbar('Refresh failed: ' + err.message);
+          showSnackbar('Refresh failed: ' + String(err?.message || err));
         }
       } finally {
         inFlightRefresh = false;
@@ -4742,7 +5289,17 @@
         setHandoffActionsDisabled(false);
       }
     });
-    document.getElementById('backToParentBtn')?.addEventListener('click', () => {
+    document.getElementById('backToParentBtn')?.addEventListener('click', (ev) => {
+      const btn = ev.currentTarget;
+      const forkedFrom = btn?.dataset?.forkedFrom || '';
+      if (state.sessionStack.length === 0 && forkedFrom) {
+        state.etag = '';
+        state.followLatest = false;
+        state.conversationId = forkedFrom;
+        showSnackbar(`Viewing parent ${forkedFrom.slice(0, 8)}`);
+        refresh(true);
+        return;
+      }
       const prev = state.sessionStack.pop();
       state.etag = '';
       if (prev) {
@@ -4929,7 +5486,7 @@
       try {
         const init = await request('ui/initialize', {
           protocolVersion: '2026-01-26',
-          appInfo: { name: 'AGY Scope', version: '0.2.0' },
+          appInfo: { name: 'AGY Scope', version: '0.3.0' },
           appCapabilities: {},
         });
         state.caps = init?.hostCapabilities || {};

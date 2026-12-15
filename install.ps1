@@ -17,14 +17,54 @@ function Get-AgyDataFiles {
     $dirs += (Join-Path $env:USERPROFILE ".gemini\antigravity-insiders")
     $dirs += (Join-Path $env:USERPROFILE ".gemini\antigravity")
     foreach ($d in ($dirs | Select-Object -Unique)) {
-        if (Test-Path $d) { Get-ChildItem -Path $d -Filter "agy_scope_*" -File -ErrorAction SilentlyContinue }
+        if (Test-Path $d) {
+            Get-ChildItem -Path $d -File -ErrorAction SilentlyContinue | Where-Object {
+                $_.Name -like "agy_scope_*" -or
+                $_.Name -in @("inflight_tools.json", "inflight_tools.json.lock", "tool_timings.jsonl",
+                    "tool_timings.jsonl.lock", "pre_invocation_dedup.json", "pre_invocation_dedup.json.lock")
+            }
+            # Antigravity's per-plugin data dir (stats DB, UI prefs) belongs to AGY Scope alone.
+            $pd = Join-Path $d "plugin_data\agy-scope"
+            if ((Test-Path $pd) -and -not (Test-IsLink $pd)) { Get-ChildItem -Path $pd -File -ErrorAction SilentlyContinue }
+        }
+    }
+    # Scrubbed error ring buffer written by scripts/diagnostics.py.
+    $diagDir = if ($env:AGY_SCOPE_TELEMETRY_DIR) { $env:AGY_SCOPE_TELEMETRY_DIR } else { Join-Path $env:USERPROFILE ".agy-scope" }
+    if (Test-Path $diagDir) {
+        Get-ChildItem -Path $diagDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -in @("recent_errors.json", "recent_errors.json.lock") -or $_.Name -like "agy_err_*.tmp" }
     }
 }
 
+function Get-PluginVersion([string]$Dir) {
+    try {
+        $v = (Get-Content (Join-Path $Dir "plugin.json") -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        if ($v) { return [string]$v }
+    } catch { }
+    return "unknown"
+}
+
+function Test-IsLink([string]$Path) {
+    # Junctions and symlinks are reparse points; Remove-Item -Recurse on them in Windows PowerShell 5.1
+    # deletes the *target's* contents, so links must be handled separately.
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return ($null -ne $item) -and (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+if ($PurgeData -and -not $Uninstall) {
+    Write-Warning "-PurgeData is only valid together with -Uninstall."
+    exit 1
+}
+
 if ($Uninstall) {
-    if (Test-Path $TargetDir) {
+    if (Test-IsLink $TargetDir) {
+        Write-Host "Removing AGY Scope link $TargetDir (linked checkout left untouched)..."
+        # Directory.Delete without recursion removes only the junction/symlink itself.
+        [System.IO.Directory]::Delete($TargetDir, $false)
+        Write-Host "AGY Scope uninstalled."
+    } elseif (Test-Path $TargetDir) {
         Write-Host "Removing AGY Scope from $TargetDir..."
-        Remove-Item -Recurse -Force $TargetDir
+        Remove-Item -LiteralPath $TargetDir -Recurse -Force
         Write-Host "AGY Scope uninstalled."
     } else {
         Write-Host "AGY Scope is not installed at $TargetDir."
@@ -33,7 +73,19 @@ if ($Uninstall) {
     if ($dataFiles.Count -gt 0) {
         if ($PurgeData) {
             Write-Host "Removing AGY Scope data files:"
-            foreach ($f in $dataFiles) { Write-Host "  $($f.FullName)"; Remove-Item -Force $f.FullName }
+            foreach ($f in $dataFiles) { Write-Host "  $($f.FullName)"; Remove-Item -LiteralPath $f.FullName -Force }
+            if (-not $env:AGY_SCOPE_TELEMETRY_DIR) {
+                $defaultDiag = Join-Path $env:USERPROFILE ".agy-scope"
+                if ((Test-Path $defaultDiag) -and -not (Get-ChildItem -LiteralPath $defaultDiag -Force)) {
+                    Remove-Item -LiteralPath $defaultDiag -Force
+                }
+            }
+            foreach ($pd in ($dataFiles | ForEach-Object { $_.DirectoryName } | Select-Object -Unique)) {
+                if ((Split-Path $pd -Leaf) -eq "agy-scope" -and (Split-Path (Split-Path $pd -Parent) -Leaf) -eq "plugin_data" -and
+                    -not (Get-ChildItem -LiteralPath $pd -Force)) {
+                    Remove-Item -LiteralPath $pd -Force
+                }
+            }
         } else {
             Write-Host ""
             Write-Host "AGY Scope's local stats/state files were kept:"
@@ -97,15 +149,19 @@ if (-not $PyExe) {
 
 New-Item -ItemType Directory -Force -Path (Split-Path $TargetDir) | Out-Null
 
-if (Test-Path (Join-Path $TargetDir ".git")) {
+$TargetIsLink = Test-IsLink $TargetDir
+if ($TargetIsLink) {
+    Write-Host "AGY Scope at $TargetDir is a junction/symlink (developer checkout); not updating or rewriting it. Running doctor..."
+} elseif (Test-Path (Join-Path $TargetDir ".git")) {
     Write-Host "Updating existing AGY Scope install at $TargetDir..."
+    $OldVersion = Get-PluginVersion $TargetDir
     foreach ($cfg in $PyConfigFiles) {
         $gitPath = $cfg -replace '\\', '/'
         $dirty = Invoke-Git -C $TargetDir status --porcelain '--' $gitPath
         if (-not $dirty) { continue }
         # Only undo the edit if it is exactly this installer's python3 rewrite; never discard user edits.
         $headText = (Invoke-Git -C $TargetDir show "HEAD:$gitPath") -join "`n"
-        $current = Get-NormalizedText (Get-Content (Join-Path $TargetDir $cfg) -Raw)
+        $current = Get-NormalizedText (Get-Content (Join-Path $TargetDir $cfg) -Raw -Encoding UTF8)
         $ours = $false
         foreach ($exe in @($PyConfigCmd, "python", $PyExe)) {
             if ((Get-NormalizedText (Convert-PythonCommand $headText $exe)) -ceq $current) { $ours = $true; break }
@@ -117,6 +173,12 @@ if (Test-Path (Join-Path $TargetDir ".git")) {
         Invoke-Git -C $TargetDir checkout '--' $gitPath | Out-Null
     }
     Invoke-Git -C $TargetDir pull --ff-only
+    $NewVersion = Get-PluginVersion $TargetDir
+    if ($OldVersion -ne $NewVersion) {
+        Write-Host "Updated AGY Scope v$OldVersion -> v$NewVersion. What changed: $(Join-Path $TargetDir 'CHANGELOG.md')"
+    } else {
+        Write-Host "AGY Scope is up to date (v$NewVersion)."
+    }
 } elseif (Test-Path $TargetDir) {
     Write-Host "AGY Scope already exists at $TargetDir; running doctor..."
 } else {
@@ -124,7 +186,7 @@ if (Test-Path (Join-Path $TargetDir ".git")) {
     Invoke-Git clone --depth 1 $RepoUrl $TargetDir
 }
 
-if ($PyConfigCmd -ne "python3") {
+if ($PyConfigCmd -ne "python3" -and -not $TargetIsLink) {
     Write-Host "Configuring AGY Scope to use '$PyConfigCmd' instead of 'python3' on Windows..."
     foreach ($cfg in $PyConfigFiles) {
         $p = Join-Path $TargetDir $cfg

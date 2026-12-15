@@ -272,8 +272,23 @@ def compute_model_error_rates(
     max_bytes: int = 12 * 1024 * 1024,
     max_files: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    steps: dict[str, int] = {}
-    errors: dict[str, int] = {}
+    """Per-model capacity-error rates from local transcripts.
+
+    Two kinds of model call are counted:
+    - planner turns: PLANNER_RESPONSE steps (by `model`) and ERROR_MESSAGE capacity errors (failed turns);
+    - tool backends: a tool such as search_web or generate_image calls its own model (search_web uses
+      gemini-3.5-flash-lite). Its 503s land on the GENERIC tool step, so the model never has planner steps.
+      Each such error is matched to its tool call by position (the GENERIC steps after a planner step follow
+      its tool_calls order), and every call of that tool counts as an attempt on the backend model.
+
+    `steps` = planner steps + backend tool calls, `errors` = planner + tool errors, so errors never exceed
+    attempts and per100 stays coherent. planner_steps/tool_calls/tool_errors/tools/attempts break it down;
+    recommend_model only considers planner_steps (a tool backend is not a selectable model).
+    """
+    planner_steps: dict[str, int] = {}
+    planner_errors: dict[str, int] = {}
+    tool_call_counts: dict[str, int] = {}
+    tool_errors: dict[tuple[str, str], int] = {}
     candidates: list[tuple[float, Path]] = []
     for tp in brain.glob("*/.system_generated/logs/transcript.jsonl"):
         try:
@@ -287,26 +302,57 @@ def compute_model_error_rates(
         candidates.sort(key=lambda item: item[0], reverse=True)
         candidates = candidates[:max_files]
     for _, tp in candidates:
+        pending_tools: list[str] = []
         for node in lb.load_nodes(tp):
-            if node.get("type") == "PLANNER_RESPONSE" and node.get("model"):
-                m = _normalize_model_name(str(node["model"]))
-                if m:
-                    steps[m] = steps.get(m, 0) + 1
+            ntype = node.get("type")
+            if ntype == "PLANNER_RESPONSE":
+                pending_tools = _tool_names(node)
+                for name in pending_tools:
+                    tool_call_counts[name] = tool_call_counts.get(name, 0) + 1
+                if node.get("model"):
+                    m = _normalize_model_name(str(node["model"]))
+                    if m:
+                        planner_steps[m] = planner_steps.get(m, 0) + 1
+                continue
+            tool_name = ""
+            if ntype == "GENERIC":
+                tool_name = pending_tools.pop(0) if pending_tools else ""
+            perr = lb.parse_error(node)
+            if not perr or not perr["capacity"]:
+                continue
+            em = _normalize_model_name(str(perr["model"]))
+            if not em:
+                continue
+            if ntype == "ERROR_MESSAGE":
+                planner_errors[em] = planner_errors.get(em, 0) + 1
             else:
-                perr = lb.parse_error(node)
-                if perr and perr["capacity"]:
-                    em = _normalize_model_name(str(perr["model"]))
-                    if em:
-                        errors[em] = errors.get(em, 0) + 1
+                key = (em, tool_name or "unknown")
+                tool_errors[key] = tool_errors.get(key, 0) + 1
+    backend_tools: dict[str, set[str]] = {}
+    for (em, tname) in tool_errors:
+        backend_tools.setdefault(em, set()).add(tname)
     out: dict[str, dict[str, Any]] = {}
-    for model in sorted(steps.keys() | errors.keys()):
-        n = steps.get(model, 0)
-        e = errors.get(model, 0)
-        out[model] = {
+    for model in sorted(planner_steps.keys() | planner_errors.keys() | backend_tools.keys()):
+        ps_n = planner_steps.get(model, 0)
+        pe = planner_errors.get(model, 0)
+        tools = sorted(backend_tools.get(model, set()))
+        te = sum(tool_errors.get((model, t), 0) for t in tools)
+        # Every failed tool step is itself a tool call; an unmatched one ("unknown") still counts once.
+        tc = max(sum(tool_call_counts.get(t, 0) for t in tools if t != "unknown"), te)
+        n = ps_n + tc
+        e = pe + te
+        rec: dict[str, Any] = {
             "steps": n,
             "errors": e,
             "per100": round(100.0 * e / n, 2) if n else (100.0 if e else 0.0),
+            "planner_steps": ps_n,
+            "attempts": ps_n + pe + tc,
         }
+        if tools:
+            rec["tool_calls"] = tc
+            rec["tool_errors"] = te
+            rec["tools"] = tools
+        out[model] = rec
     return out
 
 
@@ -320,11 +366,24 @@ def load_rates(home: Path, *, now: float | None = None) -> tuple[dict[str, dict[
     p = rates_cache_path(home)
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
-        rates = data.get("rates") or {}
-        stale = now - float(data.get("computed_at", 0)) > RATES_TTL_S
-        return (rates if isinstance(rates, dict) else {}), stale
     except (OSError, ValueError):
         return {}, True
+    # A truncated/hand-edited cache ([] or {"computed_at": null}) must read as stale, not raise.
+    if not isinstance(data, dict):
+        return {}, True
+    rates = data.get("rates")
+    if not isinstance(rates, dict):
+        rates = {}
+    computed_at = data.get("computed_at")
+    try:
+        computed = float(computed_at) if not isinstance(computed_at, bool) else 0.0
+    except (TypeError, ValueError):
+        computed = 0.0
+    if computed != computed:  # NaN
+        computed = 0.0
+    # A computed_at in the future (clock stepped back, copied profile) is not "fresh forever".
+    stale = (now - computed) > RATES_TTL_S or computed > now + 300.0
+    return rates, stale
 
 
 def save_rates(home: Path, rates: dict[str, dict[str, Any]]) -> None:
@@ -383,7 +442,8 @@ def recommend_model(rates: dict[str, dict[str, Any]], *, avoid: str = "") -> str
     for m, r in rates.items():
         if not isinstance(m, str) or not isinstance(r, dict):
             continue
-        steps = _num(r.get("steps"))
+        # Tool-backend models (search_web's flash-lite) have planner_steps 0: not a planner choice.
+        steps = _num(r.get("planner_steps", r.get("steps")))
         per100 = _num(r.get("per100"))
         if steps is None or per100 is None or steps < RATES_MIN_STEPS:
             continue

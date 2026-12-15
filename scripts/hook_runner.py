@@ -1,17 +1,15 @@
 """Lifecycle hook runner for AGY Scope.
 
-Enforces UTF-8/ASCII-safe JSON stdout (prevents cp949 hangs on Windows) and
-never returns decision=allow from PreToolUse.
+Enforces UTF-8/ASCII-safe JSON stdout (prevents cp949 hangs on Windows). PreToolUse returns deny/ask or
+nothing; the only decision=allow is the opt-in AGY_SCOPE_AUTO_DAEMON=1 rewrite that sets IsDaemon=true.
 """
 
 from __future__ import annotations
 
-import hashlib
+import importlib
 import json
 import os
 import re
-import sqlite3
-import subprocess
 import sys
 import threading
 import time
@@ -19,12 +17,117 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import pane_state as ps  # noqa: E402
-import server_stamp as ss  # noqa: E402
-import storage_and_bloat as sb
+import home_paths as hp  # noqa: E402
 import subagent_ledger as sl  # noqa: E402
-import telemetry_learner as tl  # noqa: E402
-import transcript_metrics as tm  # noqa: E402
+
+# Hooks run on every turn and every tool call, so their startup time is a direct tax on the user. The heavy
+# modules (transcript_metrics pulls in sqlite3, dataclasses/inspect, tempfile, ...) are imported only by the
+# event handlers that actually use them; the PreToolUse allow path never imports transcript_metrics.
+# sqlite3 and subprocess are lazy too (still patchable as hr.sqlite3 / hr.subprocess); sha1 uses the builtin.
+
+
+class _LazyModule:
+    """Module stand-in that imports the real module on first attribute access.
+
+    Attribute reads, writes and deletes are forwarded to the real module, so ``mock.patch.object(hr.tm, ...)``
+    patches the shared module object exactly as it did with an eager import.
+    """
+
+    __slots__ = ("_lazy_name",)
+
+    def __init__(self, name: str) -> None:
+        object.__setattr__(self, "_lazy_name", name)
+
+    def _lazy_load(self) -> Any:
+        name = object.__getattribute__(self, "_lazy_name")
+        mod = sys.modules.get(name)
+        return mod if mod is not None else importlib.import_module(name)
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._lazy_load(), attr)
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        setattr(self._lazy_load(), attr, value)
+
+    def __delattr__(self, attr: str) -> None:
+        delattr(self._lazy_load(), attr)
+
+    def __repr__(self) -> str:
+        return f"<lazy module {object.__getattribute__(self, '_lazy_name')!r}>"
+
+
+ps = _LazyModule("pane_state")
+ss = _LazyModule("server_stamp")
+sb = _LazyModule("storage_and_bloat")
+tl = _LazyModule("telemetry_learner")
+tm = _LazyModule("transcript_metrics")
+sqlite3 = _LazyModule("sqlite3")
+subprocess = _LazyModule("subprocess")
+
+
+def _tm_if_loaded() -> Any:
+    """transcript_metrics if something already imported (or replaced) it, else None (never imports it)."""
+    mod = globals().get("tm")
+    if not isinstance(mod, _LazyModule):
+        return mod
+    return sys.modules.get("transcript_metrics")
+
+
+def _candidate_homes() -> list[Path]:
+    """Same as tm.candidate_antigravity_homes() (honouring a patched/loaded tm) without importing it."""
+    mod = _tm_if_loaded()
+    if mod is not None:
+        return list(mod.candidate_antigravity_homes())
+    return hp.candidate_antigravity_homes()
+
+
+def _is_killed_subagent(conv_id: Any) -> bool:
+    """Same as tm.is_killed_subagent(conv_id) without importing transcript_metrics on the hot path."""
+    mod = _tm_if_loaded()
+    if mod is not None:
+        return bool(mod.is_killed_subagent(conv_id))
+    return sl.is_killed_subagent(
+        conv_id,
+        hp.candidate_antigravity_homes,
+        ledger_file=sl._ledger_path(hp.candidate_antigravity_homes, create=False),
+    )
+
+
+def _sha1_hex(data: bytes) -> str:
+    try:
+        from _sha1 import sha1 as _sha1_impl  # builtin; avoids loading OpenSSL via hashlib (same digest)
+    except ImportError:  # pragma: no cover - interpreters without the builtin module
+        from hashlib import sha1 as _sha1_impl
+    return _sha1_impl(data).hexdigest()
+
+
+def _atomic_write_json(target: Path, payload: Any, *, prefix: str = ".cg_tmp_", indent: int | None = None) -> bool:
+    """Same contract as tm._atomic_write_json (temp file in the target dir + os.replace) without tempfile."""
+    mod = _tm_if_loaded()
+    if mod is not None:
+        return bool(mod._atomic_write_json(target, payload, prefix=prefix, indent=indent))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(100):  # like tempfile.mkstemp: retry name collisions, let other OSErrors propagate
+        tmp_name = str(target.parent / f"{prefix}{os.urandom(6).hex()}.json")
+        try:
+            fd = os.open(tmp_name, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o600)
+            break
+        except FileExistsError:
+            continue
+    else:
+        raise FileExistsError(f"no usable temporary name in {target.parent}")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=True, indent=indent))  # one write; json.dump issues thousands
+            fh.flush()
+        os.replace(tmp_name, target)
+        return True
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        return False
 
 # Long-running servers/watchers that should run with IsDaemon=true. `vite` alone (or `vite dev/serve/preview`,
 # `npx vite --port 3000`) is a server; `vite build` / `vite optimize` are one-shot. `go run` is omitted because
@@ -33,10 +136,17 @@ _DAEMON_CMD_RE = re.compile(
     r"\b(npm\s+run\s+dev|pnpm\s+(?:run\s+)?dev|yarn\s+(?:run\s+)?dev|bun\s+(?:run\s+)?dev|"
     r"next\s+dev|(?<![\w.@/-])(?<!install\s)(?<!add\s)vite(?![\w.-])(?!\s+(?:build|optimize)\b)|"
     r"astro\s+dev|nuxt\s+dev|turbo\s+dev|"
-    r"uvicorn\b|gunicorn\b|fastapi\s+dev|flask\s+run|python3?\s+-m\s+http\.server|"
-    r"nodemon\b|cargo\s+watch|redis-server\b|supabase\s+start|"
+    r"uvicorn\b|gunicorn\b|fastapi\s+dev|flask\s+run|python3?\s+-m\s+http\.server|http\.server\b|"
+    r"nodemon\b|watchexec\b|cargo\s+watch|redis-server\b|supabase\s+start|"
     r"docker(?:\s+compose|-compose)\s+up(?![^|;&]*\s(?:-d|--detach)\b)|ngrok\b|cloudflared\b|"
     r"tail\s+-[a-zA-Z]*[fF]|(?:webpack|tsc|pytest|vitest|jest)\b.*--watch)",
+    re.IGNORECASE,
+)
+# Cheap pre-filter for _is_daemon_command: any daemon-ish word anywhere (path forms like `.venv/bin/uvicorn`
+# or `./node_modules/.bin/vite` defeat _DAEMON_CMD_RE's lookbehinds, so it cannot serve as the pre-filter).
+_DAEMON_HINT_RE = re.compile(
+    r"dev\b|vite|uvicorn|gunicorn|flask|http\.server|nodemon|watchexec|watch\b|redis-server|supabase|"
+    r"docker|ngrok|cloudflared|tail\b",
     re.IGNORECASE,
 )
 
@@ -51,8 +161,8 @@ _READ_TOOLS = {"read_file", "view_file"}
 _PLAN_MODE_TOOLS = {"enter_plan_mode", "exit_plan_mode"}
 # Tool names each handler acts on. hooks.json matchers must list exactly these (tests enforce the sync) so
 # the host never spawns Python for a tool the handler ignores.
-PRE_TOOL_USE_TOOLS = frozenset(_EDIT_TOOLS | _PLAN_MODE_TOOLS | _READ_TOOLS | {"run_command", "invoke_subagent", "swarm"})
-POST_TOOL_USE_TOOLS = frozenset(_EDIT_TOOLS | _PLAN_MODE_TOOLS | _READ_TOOLS | {"run_command", "manage_subagents", "swarm"})
+PRE_TOOL_USE_TOOLS = frozenset(_EDIT_TOOLS | _PLAN_MODE_TOOLS | _READ_TOOLS | {"run_command", "invoke_subagent", "swarm", "run_workflow"})
+POST_TOOL_USE_TOOLS = frozenset(_EDIT_TOOLS | _PLAN_MODE_TOOLS | _READ_TOOLS | {"run_command", "manage_subagents", "swarm", "run_workflow", "search_web"})
 # Free-text args: only unwrap a JSON string layer, never coerce '123' / 'true' / '{...}' content to non-strings.
 _TEXT_ARG_KEYS = frozenset(
     {
@@ -69,6 +179,306 @@ _PIPE_FILTER_RE = re.compile(
     r"pytest\b[^\n]*(?:-k\s|--tb=short\b|-q\b)",
     re.IGNORECASE,
 )
+# Command-position analysis for the daemon / noisy guards. Matching the raw command line flagged commands that
+# only *mention* a tool: `ps aux | grep "next dev"`, `pip install uvicorn`, heredoc bodies that write a
+# package.json with `"dev": "next dev"`, `git commit -m "fix pytest"`. Segments are split on shell operators
+# outside quotes, heredoc bodies are dropped, quoted text is masked, and only the command word (after env
+# assignments and transparent wrappers such as `npx` / `nohup` / `sudo`) is checked.
+_HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*=\S*\s+")
+# Transparent wrappers -> their options that consume the next word (`sudo -u www`, `timeout -s KILL 60`).
+_CMD_WRAPPERS: dict[str, frozenset[str]] = {
+    "sudo": frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user", "--group", "--chdir",
+                       "--host", "--prompt", "--role", "--type", "--other-user", "--command-timeout", "--close-from"}),
+    "doas": frozenset({"-u", "-C"}),
+    "env": frozenset({"-u", "-C", "-S", "--unset", "--chdir", "--split-string"}),
+    "timeout": frozenset({"-s", "-k", "--signal", "--kill-after"}),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "-n", "-p", "--class", "--classdata"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+    "npx": frozenset({"-p", "--package"}),
+    "bunx": frozenset({"-p", "--package"}),
+    "uvx": frozenset({"--with", "--from", "--python", "-p", "--with-requirements", "--with-editable", "--index"}),
+    "nohup": frozenset(), "exec": frozenset({"-a"}), "time": frozenset({"-f", "-o"}), "command": frozenset(),
+    "builtin": frozenset(), "setsid": frozenset(), "caffeinate": frozenset(), "chrt": frozenset(),
+}
+# Two-word runners -> options of the runner that consume the next word (`uv run --with x uvicorn app:app`).
+_CMD_WRAPPER_PAIRS: dict[tuple[str, str], frozenset[str]] = {
+    ("pnpm", "exec"): frozenset({"-C", "--dir", "--filter", "-F"}),
+    ("pnpm", "dlx"): frozenset({"--package"}),
+    ("yarn", "exec"): frozenset(), ("yarn", "dlx"): frozenset({"-p", "--package"}),
+    ("npm", "exec"): frozenset({"-p", "--package", "-w", "--workspace", "--prefix"}),
+    ("bun", "x"): frozenset(), ("bun", "exec"): frozenset(), ("pipx", "run"): frozenset({"--spec", "--python"}),
+    ("uv", "run"): frozenset({"--with", "--python", "-p", "--project", "--directory", "--from", "--env-file",
+                              "--package", "--extra", "--group", "--with-requirements", "--with-editable", "--index",
+                              "--index-url", "--script"}),
+    ("poetry", "run"): frozenset({"-C", "--directory", "-P", "--project"}),
+    ("pipenv", "run"): frozenset(), ("hatch", "run"): frozenset(), ("pdm", "run"): frozenset({"-p", "--project"}),
+    ("conda", "run"): frozenset({"-n", "--name", "-p", "--prefix", "--cwd"}),
+}
+# Package-manager options placed before the subcommand (`npm --prefix web run dev`, `pnpm --filter web dev`).
+_PM_GLOBAL_OPTS_WITH_ARG = frozenset({"--prefix", "-C", "--dir", "--cwd", "--filter", "-F", "--workspace"})
+_PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py|pypy3?)$")
+_PYTHON_OPTS_WITH_ARG = frozenset({"-X", "-W", "-Q", "--check-hash-based-pycs"})
+_SHELL_C_RE = re.compile(r"^(?:ba|z|da|k)?sh\s+-[a-z]*c[a-z]*\s+(['\"])(.*)\1\s*$", re.DOTALL)
+_STDOUT_TO_FILE_RE = re.compile(r"(?:^|\s)(?:1?>{1,2}|&>{1,2})\s*(?!&)\S")
+_COMPACT_OUTPUT_RE = re.compile(
+    r"(?:^|\s)(?:-q+|--quiet|--silent|--version|-V|--help|-h|--reporter[=\s]+(?:dot|dots|basic|silent|summary))(?=\s|$)",
+)
+_GIT_LOG_BOUNDED_RE = re.compile(r"--oneline\b.*\S\.\.\.?\S|\S\.\.\.?\S.*--oneline\b")
+_NOISY_FIRST_WORDS = frozenset({"pytest", "vitest", "jest", "tsc", "py.test"})
+# Package managers that run a local bin directly: `yarn jest`, `pnpm vitest`, `yarn run jest`.
+_PM_BIN_RUNNERS = frozenset({"yarn", "pnpm"})
+
+
+def _strip_heredocs(cmd: str) -> str:
+    """Drop heredoc bodies (the text between `<<EOF` and its terminator line); keep the command line itself."""
+    if "<<" not in cmd:
+        return cmd
+    out: list[str] = []
+    lines = cmd.split("\n")
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in _HEREDOC_RE.finditer(line):
+            if m.start() > 0 and line[m.start() - 1] == "<":  # `<<<` here-string, not a heredoc
+                continue
+            strip_tabs, word = bool(m.group(1)), m.group(3)
+            while i < len(lines):
+                body = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                i += 1
+                if body.strip() == word:
+                    break
+    return "\n".join(out)
+
+
+def _shell_segments(cmd: str) -> list[tuple[str, str, bool]]:
+    """Split a shell command line into (raw, masked, backgrounded) simple-command segments.
+
+    ``masked`` replaces quoted text with ``Q`` so patterns inside grep/echo arguments do not match.
+    Separators: ``;`` newline ``&&`` ``||`` ``|`` ``&`` (outside quotes; ``2>&1`` / ``&>`` are redirects).
+    """
+    text = _strip_heredocs(cmd)
+    segs: list[tuple[str, str, bool]] = []
+    raw: list[str] = []
+    masked: list[str] = []
+    quote = ""
+    n = len(text)
+    i = 0
+
+    def _flush(background: bool = False) -> None:
+        r = "".join(raw).strip()
+        if r:
+            segs.append((r, "".join(masked).strip(), background))
+        raw.clear()
+        masked.clear()
+
+    while i < n:
+        ch = text[i]
+        if quote:
+            raw.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                raw.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+                masked.append("Q")
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            raw.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            raw.append(text[i : i + 2])
+            masked.append(text[i : i + 2])
+            i += 2
+            continue
+        if ch in (";", "\n"):
+            _flush()
+            i += 1
+            continue
+        if ch == "|":
+            _flush()
+            i += 2 if text[i + 1 : i + 2] in ("|", "&") else 1
+            continue
+        if ch == "&":
+            nxt = text[i + 1 : i + 2]
+            prev = text[i - 1] if i > 0 else ""
+            if nxt == "&":
+                _flush()
+                i += 2
+                continue
+            if prev in (">", "<") or nxt == ">":
+                raw.append(ch)
+                masked.append(ch)
+                i += 1
+                continue
+            _flush(background=True)
+            i += 1
+            continue
+        raw.append(ch)
+        masked.append(ch)
+        i += 1
+    _flush()
+    return segs
+
+
+def _exe_name(word: str) -> str:
+    """Basename of a command word: path prefixes (``/`` and ``\\``) and a ``.exe`` suffix dropped, lowercased."""
+    base = re.split(r"[\\/]", word)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _skip_options(parts: list[str], i: int, with_arg: frozenset[str]) -> int:
+    """Advance past ``-x`` / ``--long[=v]`` options (and the argument of options in ``with_arg``) and one ``--``."""
+    while i < len(parts) and parts[i].startswith("-") and parts[i] != "--":
+        i += 2 if parts[i] in with_arg else 1
+    if i < len(parts) and parts[i] == "--":
+        i += 1
+    return i
+
+
+def _duration_s(word: str) -> float | None:
+    """`timeout` DURATION in seconds (``30``, ``30s``, ``5m``, ``1.5h``, ``2d``); None when unparseable."""
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", word.strip().lower())
+    if not m:
+        return None
+    return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def _exec_argv(masked: str, info: dict[str, Any] | None = None) -> list[str]:
+    """Words of the command a simple-command segment actually executes, command word first and normalized.
+
+    Strips subshell parens and env assignments, unwraps transparent wrappers (``sudo -u www``, ``env X=1``,
+    ``timeout 60``, ``nice -n 10``, ``npx -y``, ``uv run --with x``, ``poetry run`` ...), turns ``python -m mod``
+    into ``mod``, and reduces the command word to its basename without ``.exe`` (``.venv/bin/uvicorn``,
+    ``C:\\Py\\python.exe``). Arguments other than the command word are left as-is. ``info`` (optional) receives
+    ``timeout_s``: the tightest ``timeout`` DURATION wrapping the command.
+    """
+    parts = masked.strip().lstrip("({!").split()
+    i = 0
+    for _ in range(12):
+        while i < len(parts) and _ENV_ASSIGN_RE.match(parts[i] + " "):
+            i += 1
+        if i >= len(parts):
+            return []
+        name = _exe_name(parts[i])
+        if name in _CMD_WRAPPERS:
+            if name == "env" and i + 1 < len(parts) and parts[i + 1] in ("-S", "--split-string"):
+                i += 2  # env -S 'cmd args' (masked to Q) -- nothing left to inspect
+                continue
+            i = _skip_options(parts, i + 1, _CMD_WRAPPERS[name])
+            if name == "timeout" and i < len(parts):
+                dur = _duration_s(parts[i])
+                if info is not None and dur is not None:
+                    info["timeout_s"] = min(dur, info.get("timeout_s", dur))
+                i += 1  # the DURATION positional
+            elif name in ("nice", "chrt") and i < len(parts) and parts[i].lstrip("-").isdigit():
+                i += 1  # `nice -10 cmd` / `chrt 50 cmd`
+            continue
+        pair = (name, parts[i + 1]) if i + 1 < len(parts) else None
+        if pair in _CMD_WRAPPER_PAIRS:
+            i = _skip_options(parts, i + 2, _CMD_WRAPPER_PAIRS[pair])
+            continue
+        if _PYTHON_EXE_RE.match(name):
+            j = i + 1
+            while j < len(parts) and parts[j].startswith("-") and parts[j] not in ("-m", "-c", "-", "--"):
+                j += 2 if parts[j] in _PYTHON_OPTS_WITH_ARG else 1
+            if j + 1 < len(parts) and parts[j] == "-m":
+                i = j + 1  # `python -m uvicorn` executes the uvicorn module
+                continue
+            return [name] + parts[i + 1 :]
+        if name in ("npm", "pnpm", "yarn", "bun") and i + 1 < len(parts) and parts[i + 1].startswith("-"):
+            j = _skip_options(parts, i + 1, _PM_GLOBAL_OPTS_WITH_ARG)
+            if j < len(parts):
+                return [name] + parts[j:]
+        return [name] + parts[i + 1 :]
+    return []
+
+
+def _command_words(masked: str) -> str:
+    """The executed command (see ``_exec_argv``) as one string, normalized command word first."""
+    return " ".join(_exec_argv(masked))
+
+
+def _command_text(args: dict[str, Any]) -> str:
+    """run_command text; unwraps a leftover JSON string layer ('"npm run dev"') that one decode pass missed."""
+    cmd = str(args.get("CommandLine") or args.get("command") or "")
+    stripped = cmd.strip()
+    if len(stripped) >= 2 and stripped[0] == '"' and stripped[-1] == '"':
+        try:
+            dec = json.loads(stripped)
+        except ValueError:
+            dec = None
+        if isinstance(dec, str):
+            return dec
+    return cmd
+
+
+def _iter_command_segments(cmd: str, _depth: int = 0):
+    for raw, masked, background in _shell_segments(cmd):
+        m = _SHELL_C_RE.match(raw.strip())
+        if m and _depth < 2:
+            yield from _iter_command_segments(m.group(2), _depth + 1)
+            continue
+        yield raw, masked, background
+
+
+_DAEMON_BOUNDED_TIMEOUT_S = 120.0
+
+
+def _is_daemon_command(cmd: str) -> bool:
+    """True when a segment of ``cmd`` *runs* a long-lived server/watcher in the foreground.
+
+    Backgrounded segments (``server ... > log 2>&1 &``) do not block run_command and are not flagged.
+    """
+    if not cmd or not _DAEMON_HINT_RE.search(cmd):
+        return False  # cheap pre-filter: segment analysis only when a daemon pattern appears at all
+    for _raw, masked, background in _iter_command_segments(cmd):
+        if background and _STDOUT_TO_FILE_RE.search(masked):
+            continue
+        info: dict[str, Any] = {}
+        words = " ".join(_exec_argv(masked, info))
+        if info.get("timeout_s", _DAEMON_BOUNDED_TIMEOUT_S + 1) <= _DAEMON_BOUNDED_TIMEOUT_S:
+            continue  # `timeout 30 npm run dev`: a bounded smoke run, not a session-long server
+        if words and _DAEMON_CMD_RE.match(words):
+            return True
+    return False
+
+
+def _is_noisy_command(cmd: str) -> bool:
+    """True when ``cmd`` runs a test/lint/log tool whose output is not filtered, redirected or made compact."""
+    if not cmd or not _NOISY_CMD_RE.search(cmd) or _PIPE_FILTER_RE.search(cmd):
+        return False
+    for _raw, masked, _background in _iter_command_segments(cmd):
+        parts = _exec_argv(masked)
+        if not parts:
+            continue
+        first = parts[0]
+        if first in _PM_BIN_RUNNERS and len(parts) >= 2:
+            sub = parts[2] if parts[1] == "run" and len(parts) >= 3 else parts[1]
+            if sub in _NOISY_FIRST_WORDS:
+                first = sub  # `yarn jest` / `pnpm vitest` run the local bin
+        noisy = (
+            first in _NOISY_FIRST_WORDS
+            or (first == "npm" and len(parts) >= 2 and (parts[1] == "test" or parts[1:3] == ["run", "test"]))
+            or (first == "git" and len(parts) >= 2 and parts[1] == "log")
+        )
+        if not noisy:
+            continue
+        if _STDOUT_TO_FILE_RE.search(masked) or _COMPACT_OUTPUT_RE.search(masked):
+            continue
+        if first == "git" and _GIT_LOG_BOUNDED_RE.search(masked):
+            continue  # `git log --oneline A..B`: a bounded one-line-per-commit range
+        return True
+    return False
+
+
 _MEDIA_READ_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".pdf", ".mp3", ".mp4", ".wav", ".ico"}
 _RESEARCH_ROLE_RE = re.compile(r"\b(research|explore|search|audit|inspect|scan|survey|read)\b", re.IGNORECASE)
 _HEAVY_MODEL_RE = re.compile(r"(carbon|opus|neon|xhigh|tiered-high|pro-high)", re.IGNORECASE)
@@ -187,56 +597,134 @@ def _should_suppress_repeated_pre_invocation(
                 data.pop(k, None)
         try:
             state_file.parent.mkdir(parents=True, exist_ok=True)
-            tm._atomic_write_json(state_file, data)
+            _atomic_write_json(state_file, data)
         except Exception:
             pass
     return len(kept) == 0
 
 
+_READ_RANGE_COUNT_MAX_BYTES = 4 * 1024 * 1024
+
+
+_READ_SLICE_MAX_LINES = 400
+_WHOLE_READ_MAX_LINES = 200
+_WHOLE_READ_MAX_BYTES = 16384
+
+
+def _read_target(args: dict[str, Any], workspace: str | None) -> Path | None:
+    raw_path = str(
+        args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("file_path") or ""
+    ).strip()
+    if not raw_path:
+        return None
+    p = Path(os.path.expanduser(raw_path))
+    if not p.is_absolute() and workspace:
+        p = Path(os.path.expanduser(workspace)) / p
+    return p
+
+
+def _byte_offset(args: dict[str, Any]) -> int:
+    """ByteOffset of a read (line numbers of a StartLine/EndLine read count from there); 0 when absent/invalid."""
+    val = args.get("ByteOffset", args.get("byteOffset"))
+    try:
+        return max(0, int(str(val).strip())) if val not in (None, "", False) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _sliced_read_lines(
+    args: dict[str, Any], workspace: str | None, start: int, end: int | None
+) -> int | None:
+    """Lines a StartLine/EndLine read actually returns, counted from ``ByteOffset`` when one is given.
+
+    An over-wide EndLine past EOF (``1-800`` on a 150-line file) returns only the file's lines; ``end=None`` is
+    an open-ended slice to EOF (counted only far enough to know whether it exceeds the slice cap). Returns None
+    when the file cannot be counted (missing, unreadable, or more than 4MB past the offset).
+    """
+    p = _read_target(args, workspace)
+    if p is None:
+        return None
+    offset = _byte_offset(args)
+    first = max(1, start)
+    try:
+        if not p.is_file() or p.stat().st_size - offset > _READ_RANGE_COUNT_MAX_BYTES:
+            return None
+        limit = max(0, end) if end is not None else first + _READ_SLICE_MAX_LINES
+        with p.open("rb") as fh:
+            if offset:
+                fh.seek(offset)
+            total = sum(1 for _ in zip(range(limit), fh))
+        return max(0, (min(end, total) if end is not None else total) - first + 1)
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
 def _check_whole_file_read(tool_name: str, args: dict[str, Any], workspace: str | None = None) -> str | None:
     """Return a concise reason if read_file/view_file requests an oversized or un-sliced read.
 
-    Fails open: a path that cannot be resolved/stat'd (empty, missing, unreadable) is allowed, and any
-    offset/limit-style argument (ByteOffset, Offset, Limit, ...) counts as an already-sliced read.
+    * No StartLine/EndLine: denied on a file over 200 lines / 16KB, unless an offset/limit-style argument
+      (ByteOffset, Offset, Limit, ...) already slices it.
+    * StartLine and/or EndLine: a slice (StartLine alone reads to EOF, EndLine alone from line 1), counted from
+      ByteOffset when given; denied when it returns more than 400 lines.
+
+    Fails open: a path that cannot be resolved/stat'd (empty, missing, unreadable) is allowed, except that an
+    explicit StartLine-EndLine span over 400 lines is judged on the span itself.
     """
     start_line = args.get("StartLine")
     end_line = args.get("EndLine")
-    if start_line is None or end_line is None:
+    if start_line in (None, "") and end_line in (None, ""):
         if any(args.get(k) is not None and args.get(k) != "" and args.get(k) is not False for k in _SLICE_ARG_KEYS):
             return None
-        raw_path = str(
-            args.get("Path") or args.get("AbsolutePath") or args.get("TargetFile") or args.get("file_path") or ""
-        ).strip()
-        if not raw_path:
-            return None
-        p = Path(os.path.expanduser(raw_path))
-        if not p.is_absolute() and workspace:
-            p = Path(os.path.expanduser(workspace)) / p
-        if p.suffix.lower() in _MEDIA_READ_EXTS:
+        p = _read_target(args, workspace)
+        if p is None or p.suffix.lower() in _MEDIA_READ_EXTS:
             return None
         try:
             if not p.is_file():
                 return None
-            if p.stat().st_size <= 16384:
+            if p.stat().st_size <= _WHOLE_READ_MAX_BYTES:
                 with p.open("r", encoding="utf-8", errors="replace") as fh:
-                    line_count = sum(1 for _ in zip(range(201), fh))
-                if line_count <= 200:
+                    line_count = sum(1 for _ in zip(range(_WHOLE_READ_MAX_LINES + 1), fh))
+                if line_count <= _WHOLE_READ_MAX_LINES:
                     return None
         except OSError:
             return None
         return (
-            f"Whole-file read: {tool_name} called without StartLine/EndLine on a file >200 lines / >16KB. "
-            "Locate targets with rg first and slice reads with StartLine/EndLine (<=200 lines)."
+            f"Whole-file read: {tool_name} called without StartLine/EndLine on a file "
+            f">{_WHOLE_READ_MAX_LINES} lines / >{_WHOLE_READ_MAX_BYTES // 1024}KB. Locate targets with rg first and "
+            f"slice reads with StartLine/EndLine (<={_READ_SLICE_MAX_LINES} lines per slice)."
         )
     try:
-        if int(end_line) - int(start_line) > 400:
-            return (
-                f"Whole-file read: {tool_name} requested >400 lines ({start_line}-{end_line}). "
-                "Slice reads into <=400-line ranges to prevent context bloat."
-            )
+        start_i = int(start_line) if start_line not in (None, "") else 1
+        end_i = int(end_line) if end_line not in (None, "") else None
     except (TypeError, ValueError):
-        pass
-    return None
+        return None
+    where = f" from ByteOffset {_byte_offset(args)}" if _byte_offset(args) else ""
+    if end_i is None:
+        returned = _sliced_read_lines(args, workspace, start_i, None)
+        if returned is None:
+            p = _read_target(args, workspace)
+            try:
+                huge = p is not None and p.is_file()  # exists but too large to count: certainly over the cap
+            except OSError:
+                huge = False
+            if not huge:
+                return None
+        elif returned <= _READ_SLICE_MAX_LINES:
+            return None
+        return (
+            f"Whole-file read: {tool_name} has StartLine={start_line} but no EndLine{where}, an open-ended slice of "
+            f">{_READ_SLICE_MAX_LINES} lines to EOF. Add an EndLine so each slice is <={_READ_SLICE_MAX_LINES} lines."
+        )
+    if end_i - start_i + 1 <= _READ_SLICE_MAX_LINES:
+        return None
+    returned = _sliced_read_lines(args, workspace, start_i, end_i)
+    if returned is not None and returned <= _READ_SLICE_MAX_LINES:
+        return None
+    return (
+        f"Whole-file read: {tool_name} requested >{_READ_SLICE_MAX_LINES} lines ({start_i}-{end_i}{where}). "
+        f"Slice reads into <={_READ_SLICE_MAX_LINES}-line ranges to prevent context bloat."
+    )
+
 
 _CRITICAL_PREFIXES = (
     "CRITICAL SILENT BLOAT:",
@@ -254,6 +742,9 @@ _CRITICAL_PREFIXES = (
     "Runaway-loop",
     "Identical tool-call",
     "Model/effort switch",
+    "Plan/Execute split-model",
+    "Cold resume on large thread:",
+    "Inline media bloat:",
     "Model mismatch:",
     "Thinking level",
     "Context spike",
@@ -284,6 +775,9 @@ _CRITICAL_PREFIXES = (
     # Fan-out:/Straggler: stay critical (they matter mid-turn while the parent waits); fanout_detectors bounds
     # both to recent launches so stale history no longer bypasses the invocationNum filter.
     "Fan-out:",
+    # search_web 429s matter mid-turn (the agent is retrying right now); they were held until the next user turn.
+    "Search grounding rate limited",
+    "Search fan-out:",
     "Churn:",
     "Idle budget:",
     "Subagent/swarm on Claude",
@@ -295,10 +789,13 @@ _FANOUT_MAX_LINES = 5000
 _NO_BACKGROUND_REFRESH_ENV = "AGY_SCOPE_NO_BACKGROUND_REFRESH"
 _ALERT_PRIORITY_TIERS: tuple[tuple[str, ...], ...] = (
     ("Open AGY Scope:", "CRITICAL SILENT BLOAT:", "URGENT:"),
-    ("Stalled worker:", "Loop thrash:", "Swarm worker thrashing:", "Capacity fan-out:", "Capacity:", "Straggler:"),
-    ("Prefix invalidation:", "Cache-miss streak:"),
+    (
+        "Stalled worker:", "Loop thrash:", "Swarm worker thrashing:", "Capacity fan-out:", "Capacity:", "Straggler:",
+        "Search grounding rate limited", "Search fan-out:",
+    ),
+    ("Prefix invalidation:", "Cache-miss streak:", "Plan/Execute split-model", "Cold resume on large thread:"),
     ("Tool thrashing:", "Identical tool-call", "ReAct error cascade:", "Swarm/loop ping-pong:", "Spinning / no-progress rewrites:", "Runaway-loop"),
-    ("Context rot risk:", "Tool-output bloat:", "Context spike", "Output spike:"),
+    ("Context rot risk:", "Tool-output bloat:", "Inline media bloat:", "Context spike", "Output spike:"),
     ("Compaction detected:", "Post-compaction", "Pinned memory"),
 )
 
@@ -353,6 +850,37 @@ def _emit(payload: dict[str, Any]) -> None:
         sys.stdout.flush()
 
 
+def _pid_alive(pid: int) -> bool:
+    """Side-effect-free liveness probe. On Windows ``os.kill(pid, 0)`` sends CTRL_C_EVENT, so defer to
+    quota_collector.pid_exists (imported lazily: only the SessionStart companion check needs it)."""
+    try:
+        from quota_collector import pid_exists
+    except Exception:
+        if os.name == "nt":
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return bool(pid_exists(pid))
+
+
+def _is_wsl() -> bool:
+    """True inside WSL (never on native Windows, where node.exe is simply the native node)."""
+    if os.name == "nt":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        with open("/proc/sys/kernel/osrelease", encoding="utf-8", errors="replace") as fh:
+            return "microsoft" in fh.read().lower()
+    except OSError:
+        return False
+
+
 def _resolve_win_wsl_path(p: Path) -> str:
     resolved = str(p.resolve())
     if resolved.startswith("/mnt/") and len(resolved) >= 7 and resolved[5].isalpha() and resolved[6] == "/":
@@ -369,7 +897,7 @@ def _companion_state_dir() -> Path:
     An existing home belongs to the IDE and is left untouched; only a directory this plugin creates
     itself is made user-private (0700).
     """
-    homes = tm.candidate_antigravity_homes()
+    homes = _candidate_homes()
     state_dir: Path | None = None
     for root in homes:
         if root.is_dir() and not root.is_symlink():
@@ -400,17 +928,20 @@ def _ensure_titlebar_companion() -> None:
     try:
         if pid_file.is_file() and not pid_file.is_symlink():
             old_pid = tm._safe_int(pid_file.read_text(encoding="utf-8").strip())
-            if old_pid > 0:
-                os.kill(old_pid, 0)
+            if old_pid > 0 and _pid_alive(old_pid):
                 return
     except Exception:
         pass
     try:
         import shutil
 
-        win_node_cmd = shutil.which("node.exe")
-        win_node = Path(win_node_cmd) if win_node_cmd else Path("/mnt/c/Program Files/nodejs/node.exe")
-        if win_node.is_file():
+        # WSL: launch the Windows node.exe (the IDE's CDP port lives on the Windows side) with \\wsl.localhost
+        # paths. Native Windows also finds node.exe on PATH but must take the plain branch with native paths.
+        win_node: Path | None = None
+        if _is_wsl():
+            win_node_cmd = shutil.which("node.exe")
+            win_node = Path(win_node_cmd) if win_node_cmd else Path("/mnt/c/Program Files/nodejs/node.exe")
+        if win_node is not None and win_node.is_file():
             import time
 
             stamp_file = state_dir / "agy-scope-titlebar.win.stamp"
@@ -452,6 +983,7 @@ def _ensure_titlebar_companion() -> None:
             env=env,
             start_new_session=True,
             close_fds=True,
+            creationflags=0x08000000 if os.name == "nt" else 0,  # CREATE_NO_WINDOW: no console flash
         )
     except Exception:
         pass
@@ -570,6 +1102,16 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
             f"({len(eager_tools)} eager tool(s), {lazy_count} lazy server(s); {tool_bloat['total_chars']:,} config chars). "
             f"Disable unused servers in Customizations > Installed or /mcp.{eager_preview}{idle_preview}"
         )
+    if not is_sub:
+        try:
+            import update_check
+
+            update_check.maybe_spawn_background_refresh()
+            notice = update_check.update_notice()
+        except Exception:
+            notice = None
+        if notice:
+            lines.append(f"{notice} Mention this to the user once.")
     lines.append("</agy-scope>")
 
     if len(lines) <= 2:
@@ -735,6 +1277,7 @@ _SUBAGENT_HINTS = (
     "invoke_subagent",
     "manage_subagents",
     "swarm",
+    "run_workflow",
     "sender=",
     "Created the following subagent",
 )
@@ -768,6 +1311,7 @@ def _extract_subagent_ids_from_nodes(
     conversation_id: str | None = None,
     swarm_members: dict[str, dict[str, Any]] | None = None,
     max_nodes: int = 400,
+    transcript_path: Path | None = None,
 ) -> list[str]:
     """Extract child subagent/swarm conversation IDs from already-loaded nodes without re-reading disk."""
     found: list[str] = []
@@ -790,6 +1334,11 @@ def _extract_subagent_ids_from_nodes(
                 for match in tm._SUBAGENT_SENDER_RE.findall(raw_str):
                     if match != conversation_id and match not in seen:
                         seen.add(match)
+                        # "[Message] sender=<parent>" in a subagent names its parent, not a child.
+                        if transcript_path is not None and conversation_id and tm._is_parent_of(
+                            transcript_path, match, conversation_id
+                        ):
+                            continue
                         found.append(match)
     return found
 
@@ -964,6 +1513,7 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
                         _all_nodes,
                         conversation_id=str(conv_id) if conv_id else None,
                         swarm_members=_swarm_members,
+                        transcript_path=_cap_path,
                     )
                     _brain = _cap_path.parents[3] if len(_cap_path.parents) > 3 else None
                     if _wids and _brain is not None:
@@ -987,12 +1537,20 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     # Dedup first, then prioritize/cap, so items past the cap are not lost behind already-seen ones.
     _eligible = set(alerts)
     _overflow: list[str] = []
-    suppressed = (not alerts) or _should_suppress_repeated_pre_invocation(
-        str(conv_id) if conv_id else None,
-        alerts,
-        max_alerts=_MAX_PRE_INVOCATION_ALERTS,
-        overflow_out=_overflow,
-    )
+    try:
+        suppressed = (not alerts) or _should_suppress_repeated_pre_invocation(
+            str(conv_id) if conv_id else None,
+            alerts,
+            max_alerts=_MAX_PRE_INVOCATION_ALERTS,
+            overflow_out=_overflow,
+        )
+    except Exception:
+        # Dedup state unavailable (unwritable home, ...): emit without dedup rather than drop popped warnings.
+        _overflow = []
+        _shown = _prioritize_alerts(alerts, max_alerts=_MAX_PRE_INVOCATION_ALERTS)
+        _overflow.extend(a for a in alerts if a not in _shown)
+        alerts = _shown
+        suppressed = not alerts
     # Popped pending warnings filtered out by invocationNum or capped out are re-queued, not lost
     # (ones dropped by dedup were already shown within the TTL).
     if _pending:
@@ -1003,11 +1561,16 @@ def handle_pre_invocation(payload: dict[str, Any]) -> dict[str, Any]:
     if suppressed:
         return {}
     body = "\n".join(f"- {a}" for a in alerts)
+    total_ctx = tm._safe_int(metrics.get("total_context_tokens"))
+    ceiling = tm._safe_int(metrics.get("compaction_ceiling"))
+    ctx_pct_str = f" ({round(100.0 * total_ctx / ceiling)}%)" if ceiling > 0 else ""
     header_parts = [
-        f"Context: {metrics.get('total_context_tokens', 0):,} tokens",
+        f"Context: {total_ctx:,} tokens{ctx_pct_str}",
         f"Cache hit: {metrics.get('cache_hit_pct', 0.0)}%",
         f"Model: {metrics.get('model') or 'unknown'}",
     ]
+    if metrics.get("forked_from"):
+        header_parts.append(f"Forked: {str(metrics['forked_from'])[:8]}")
     if metrics.get("durable_ssd_hit"):
         header_parts.append("SSD restore: durable_ssd_hit")
     cma = metrics.get("cache_miss_attribution") if isinstance(metrics.get("cache_miss_attribution"), dict) else None
@@ -1090,8 +1653,12 @@ def _arg_bool(val: Any) -> bool:
 def _extract_tool_call(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """Return (tool_name, args) with every arg value JSON-decoded once, centrally."""
     tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
-    tool_name = str(tool_call.get("name") or payload.get("tool_name") or "")
-    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else payload.get("tool_input") or {}
+    tool_name = str(tool_call.get("name") or payload.get("tool_name") or payload.get("toolName") or "")
+    args: Any = None
+    for cand in (tool_call.get("args"), tool_call.get("arguments"), payload.get("tool_input"), payload.get("toolInput")):
+        if cand is not None and cand != "":
+            args = cand  # first present source wins; a JSON-string args object is decoded below
+            break
     if isinstance(args, str):
         try:
             args = json.loads(args)
@@ -1134,9 +1701,7 @@ def _tool_call_key(payload: dict[str, Any], tool_name: str, conv_id: Any) -> str
         return tc_id
     # No call id: disambiguate parallel calls of the same tool by their (decoded) args.
     _, args = _extract_tool_call(payload)
-    digest = hashlib.sha1(
-        json.dumps(args, sort_keys=True, default=str).encode("utf-8", errors="replace")
-    ).hexdigest()[:12]
+    digest = _sha1_hex(json.dumps(args, sort_keys=True, default=str).encode("utf-8", errors="replace"))[:12]
     return f"{conv_id or ''}:{tool_name}:{digest}"
 
 
@@ -1183,7 +1748,7 @@ def _record_inflight_tool_start(payload: dict[str, Any], tool_name: str, conv_id
                 if not data[oldest_k]:
                     data.pop(oldest_k)
                 total -= 1
-            tm._atomic_write_json(p, data, prefix=".agy_inflight_")
+            _atomic_write_json(p, data, prefix=".agy_inflight_")
     except OSError:
         pass
 
@@ -1231,7 +1796,7 @@ def _consume_inflight_tool_duration(payload: dict[str, Any], tool_name: str, con
             start_ts = starts.pop(0)
             if not starts:
                 data.pop(key, None)
-            tm._atomic_write_json(p, data, prefix=".agy_inflight_")
+            _atomic_write_json(p, data, prefix=".agy_inflight_")
     except OSError:
         return None
     if start_ts is None:
@@ -1293,13 +1858,96 @@ def _loop_confirmed_by_transcript(payload: dict[str, Any], conv_id: Any, tool_na
     return run >= _LOOP_STREAK_DENY - 1
 
 
+_PRETOOL_FLAGS_FILE = "agy_scope_pretool_flags.json"
+_PRETOOL_FLAGS_TTL_S = 3600.0
+_PRETOOL_FLAGS_MAX = 64
+_FLAG_KEY = "_agy_flag"
+
+
+def _mark_pretool_flag(payload: dict[str, Any], tool_name: str, conv_id: Any, category: str) -> None:
+    """Remember that PreToolUse already showed ``category``'s warning (as an ask reason) for this call."""
+    try:
+        p = _companion_state_dir() / _PRETOOL_FLAGS_FILE
+        if p.is_symlink():
+            return
+        key = _tool_call_key(payload, tool_name, conv_id)
+        now = time.time()
+        with sl.file_lock(str(p) + ".lock"):
+            data = _load_pretool_flags(p, now)
+            data[key] = [category, now]
+            if len(data) > _PRETOOL_FLAGS_MAX:
+                for k, _ in sorted(data.items(), key=lambda kv: kv[1][1])[: len(data) - _PRETOOL_FLAGS_MAX]:
+                    data.pop(k, None)
+            _atomic_write_json(p, data, prefix=".agy_flags_")
+    except Exception:
+        pass
+
+
+def _load_pretool_flags(p: Path, now: float) -> dict[str, list[Any]]:
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8", errors="replace")) if p.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    out: dict[str, list[Any]] = {}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if (
+                isinstance(v, list)
+                and len(v) == 2
+                and isinstance(v[1], (int, float))
+                and 0.0 <= now - float(v[1]) < _PRETOOL_FLAGS_TTL_S
+            ):
+                out[str(k)] = [str(v[0]), float(v[1])]
+    return out
+
+
+def _consume_pretool_flag(payload: dict[str, Any], tool_name: str, conv_id: Any, category: str) -> bool:
+    """True (and forget the mark) when PreToolUse already surfaced ``category`` for this exact call.
+
+    Lets PostToolUse skip re-queueing a warning the user just approved past, so it is not shown twice.
+    """
+    try:
+        p = _companion_state_dir() / _PRETOOL_FLAGS_FILE
+        if p.is_symlink() or not p.is_file():
+            return False
+        key = _tool_call_key(payload, tool_name, conv_id)
+        with sl.file_lock(str(p) + ".lock"):
+            data = _load_pretool_flags(p, time.time())
+            entry = data.get(key)
+            if not entry or entry[0] != category:
+                return False
+            data.pop(key, None)
+            _atomic_write_json(p, data, prefix=".agy_flags_")
+        return True
+    except Exception:
+        return False
+
+
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
-    """Enforce killed-subagent stop, >=140K edit chunking, plan-mode warning, and IsDaemon: true guardrails. Never returns decision=allow."""
+    """Enforce killed-subagent stop, >=140K edit chunking, plan-mode warning, and IsDaemon: true guardrails.
+
+    Returns {} (no opinion), a deny, or an ask. The one decision=allow is AGY_SCOPE_AUTO_DAEMON=1 on a foreground
+    server command: allow with ``overwrite: {"IsDaemon": true}`` instead of asking.
+    """
+    resp = _pre_tool_use_decision(payload)
+    flag = resp.pop(_FLAG_KEY, None) if isinstance(resp, dict) else None
+    if flag and resp.get("decision") == "ask":
+        # An approved ask still runs the tool: time it, and keep PostToolUse from repeating the same warning.
+        tool_name, _ = _extract_tool_call(payload)
+        conv_id = payload.get("conversationId") or payload.get("conversation_id")
+        _record_inflight_tool_start(payload, tool_name, conv_id)
+        _mark_pretool_flag(payload, tool_name, conv_id, str(flag))
+    return resp
+
+
+def _pre_tool_use_decision(payload: dict[str, Any]) -> dict[str, Any]:
+    """PreToolUse verdict: {} to let the host decide, ``deny``/``ask`` with a reason, or -- only under
+    AGY_SCOPE_AUTO_DAEMON=1 for a foreground server -- ``allow`` with an IsDaemon=true overwrite."""
     tool_name, args = _extract_tool_call(payload)
     conv_id = payload.get("conversationId") or payload.get("conversation_id")
     tpath = payload.get("transcriptPath") or payload.get("transcript_path")
 
-    if tm.is_killed_subagent(conv_id):
+    if _is_killed_subagent(conv_id):
         try:
             tl.record_guardrail_block("killed_subagent", 5000)
         except Exception:
@@ -1308,7 +1956,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     if conv_id and tool_name and os.environ.get("AGY_ALLOW_LOOP") != "1":
         raw_sig = f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)[:512]}"
-        sig = hashlib.sha1(raw_sig.encode("utf-8", errors="replace")).hexdigest()
+        sig = _sha1_hex(raw_sig.encode("utf-8", errors="replace"))
         try:
             streak = tl.record_and_check_tool_streak(str(conv_id), sig)
             if streak >= _LOOP_STREAK_DENY and _loop_confirmed_by_transcript(payload, conv_id, tool_name):
@@ -1379,8 +2027,10 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 "decision": "ask",
                 "reason": (
                     f"AGY Scope: Calling {tool_name} at {total_ctx:,} tokens mutates the prompt prefix "
-                    "and can wipe the KV cache (#198137). Proceed?"
+                    "and can wipe the KV cache (#198137). Use the same model for Planner and Executor "
+                    "to avoid a split-model KV-cache wipe. Proceed?"
                 ),
+                _FLAG_KEY: "plan_mode_cache",
             }
 
     elif tool_name in _READ_TOOLS:
@@ -1430,8 +2080,8 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                 }
 
     elif tool_name == "run_command":
-        cmd = str(args.get("CommandLine") or args.get("command") or "")
-        if not _arg_bool(args.get("IsDaemon")) and _DAEMON_CMD_RE.search(cmd):
+        cmd = _command_text(args)
+        if not _arg_bool(args.get("IsDaemon")) and _is_daemon_command(cmd):
             if os.environ.get("AGY_SCOPE_AUTO_DAEMON") == "1":
                 _record_inflight_tool_start(payload, tool_name, conv_id)
                 return {"decision": "allow", "overwrite": {"IsDaemon": True}}
@@ -1441,22 +2091,86 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     "AGY Scope: Long-running server/watcher detected with IsDaemon=false. "
                     "Set IsDaemon: true on run_command so 30-minute idle wakeups do not evict the KV prompt cache."
                 ),
+                _FLAG_KEY: "daemon_guard",
             }
-        if (
-            os.environ.get("AGY_ALLOW_NOISY_CMD") != "1"
-            and _NOISY_CMD_RE.search(cmd)
-            and not _PIPE_FILTER_RE.search(cmd)
-        ):
+        if os.environ.get("AGY_ALLOW_NOISY_CMD") != "1" and _is_noisy_command(cmd):
             return {
                 "decision": "ask",
                 "reason": (
                     "AGY Scope: Unfiltered test/lint/log output can bloat context. "
                     "Pipe through '| tail -n 80', '| head -n 80', or add '-q' to keep tool output compact. Proceed anyway?"
                 ),
+                _FLAG_KEY: "noisy_command",
             }
 
     _record_inflight_tool_start(payload, tool_name, conv_id)
     return {}
+
+
+_ERROR_FIELD_KEYS = ("error", "toolError", "tool_error", "errorMessage")
+_RESPONSE_FIELD_KEYS = ("toolResponse", "tool_response", "output", "result")
+_ERROR_RESPONSE_MAX_CHARS = 600
+# A long plain-string response counts only when it *is* an error: it starts (after the host's "Created At:" /
+# "Completed At:" step header) with an error envelope -- the host's step-error prefix, an error/failed/HTTP-status
+# line, a Google error JSON body, or an HTML error page. Search results start with their own text ("The search
+# for ...") and are never scanned, however often they quote "HTTP 429" / RESOURCE_EXHAUSTED.
+_ERROR_HEAD_RE = re.compile(
+    r"\s*(?:(?:Created|Completed) At:[^\n]*\n\s*)*"
+    r"(?=(?:Encountered error in step execution:|error\b|failed\b|failure\b|exception\b|traceback\b|"
+    r"transport error|rpc error|status\s*code\b|http(?:/[\d.]+)?\s*\d{3}\b|\d{3}\s+too many requests|"
+    r"too many requests|resource[_ ]exhausted|quota exceeded|rate limit(?:ed)?\b|\{\s*\"error\"|"
+    r"<!doctype html|<html))",
+    re.IGNORECASE,
+)
+_ERROR_HEAD_SCAN_CHARS = 4000
+# 429 spellings the shared rate-limit pattern misses: "429 Too Many Requests", "code": 429, an HTML
+# "<title>Error 429 (Too Many Requests)</title>" page.
+_HTTP_429_ALT_RE = re.compile(
+    r"\b429\b[^\n]{0,40}too many requests|too many requests[^\n]{0,40}\b429\b|\"code\"\s*:\s*429\b|"
+    r"\bstatus(?:\s*code)?\s*[:=]?\s*429\b|\berror\s*429\b",
+    re.IGNORECASE,
+)
+
+
+def _error_shaped_head(text: str) -> str:
+    """The leading error envelope of ``text`` (bounded), or "" when ``text`` does not start like an error."""
+    m = _ERROR_HEAD_RE.match(text)
+    if not m:
+        return ""
+    return text[m.end() : m.end() + _ERROR_HEAD_SCAN_CHARS]
+
+
+def _search_web_error_text(payload: dict[str, Any]) -> str:
+    """Error text of a search_web call, excluding successful search *results*.
+
+    Result snippets routinely quote "HTTP 429" / "RESOURCE_EXHAUSTED" (e.g. researching API rate limits), so a
+    response body counts only when it is short (an error envelope), starts with an error shape (see
+    ``_ERROR_HEAD_RE``; a long Google error JSON with ``details`` or an HTML 429 page), or via its own
+    error/status fields.
+    """
+    parts: list[str] = []
+    for key in _ERROR_FIELD_KEYS:
+        val = payload.get(key)
+        if val:
+            parts.append(val if isinstance(val, str) else json.dumps(val, default=str))
+    for key in _RESPONSE_FIELD_KEYS:
+        val = payload.get(key)
+        if isinstance(val, dict):
+            for sub in ("error", "errorMessage", "status", "code"):
+                sv = val.get(sub)
+                if sv:
+                    parts.append("HTTP 429" if str(sv).strip() == "429" else str(sv))
+        elif isinstance(val, str):
+            if len(val) <= _ERROR_RESPONSE_MAX_CHARS:
+                parts.append(val)
+            else:
+                head = _error_shaped_head(val)
+                if head:
+                    parts.append(head)
+    text = " ".join(parts)
+    if text and _HTTP_429_ALT_RE.search(text):
+        text += " HTTP 429"
+    return text
 
 
 def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
@@ -1516,14 +2230,15 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     elif tool_name == "run_command":
         if not _arg_bool(args.get("IsDaemon")):
-            cmd = str(args.get("CommandLine") or args.get("command") or "")
-            if _DAEMON_CMD_RE.search(cmd):
-                _queue_warning(
-                    conv_id,
-                    "daemon_guard",
-                    "Daemon guard: Long-running server/watcher detected with IsDaemon=false. "
-                    "Set IsDaemon: true on run_command so 30-minute idle wakeups do not evict the KV prompt cache.",
-                )
+            cmd = _command_text(args)
+            if _is_daemon_command(cmd):
+                if not _consume_pretool_flag(payload, tool_name, conv_id, "daemon_guard"):
+                    _queue_warning(
+                        conv_id,
+                        "daemon_guard",
+                        "Daemon guard: Long-running server/watcher detected with IsDaemon=false. "
+                        "Set IsDaemon: true on run_command so 30-minute idle wakeups do not evict the KV prompt cache.",
+                    )
             else:
                 import latency_breakdown as lb
 
@@ -1532,8 +2247,8 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
                     _queue_warning(conv_id, "network_timeout", _net_risk)
                 elif (
                     os.environ.get("AGY_ALLOW_NOISY_CMD") != "1"
-                    and _NOISY_CMD_RE.search(cmd)
-                    and not _PIPE_FILTER_RE.search(cmd)
+                    and _is_noisy_command(cmd)
+                    and not _consume_pretool_flag(payload, tool_name, conv_id, "noisy_command")
                 ):
                     _queue_warning(
                         conv_id,
@@ -1563,15 +2278,23 @@ def handle_post_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             read_warn = _check_whole_file_read(tool_name, args, _workspace_path(payload))
             if read_warn:
                 _queue_warning(conv_id, "whole_file_read", read_warn)
+    elif tool_name == "search_web":
+        if tm.is_rate_limit_error(_search_web_error_text(payload)):
+            _queue_warning(
+                conv_id,
+                "search_web_429",
+                "Search grounding rate limited (HTTP 429 on search_web). Separate from model token quota — "
+                "stop retrying search_web and use local tools or wait for cooldown.",
+            )
     elif tool_name in _PLAN_MODE_TOOLS:
         metrics = tm.get_latest_context_summary(transcript_path=tpath, conversation_id=conv_id)
         total_ctx = tm._safe_int(metrics.get("total_context_tokens"))
-        if total_ctx >= 30000:
+        if total_ctx >= 30000 and not _consume_pretool_flag(payload, tool_name, conv_id, "plan_mode_cache"):
             _queue_warning(
                 conv_id,
                 "plan_mode_cache",
                 f"Plan mode cache: Calling {tool_name} at {total_ctx:,} tokens mutates the prompt prefix "
-                "and can wipe the KV cache (#198137).",
+                "and can wipe the KV cache (#198137). Use the same model for Executor to avoid a split-model cache wipe.",
             )
     return {}
 
@@ -1630,7 +2353,7 @@ def _pretool_kill_switch_active() -> bool:
     if os.environ.get("AGY_HOOKS_DISABLED") == "1":
         return True
     try:
-        for home in tm.candidate_antigravity_homes():
+        for home in _candidate_homes():
             if (home / _KILL_SWITCH_FILE).exists():
                 return True
         return False
@@ -1717,7 +2440,7 @@ def _run_pre_tool_use() -> None:
         if _is_self_protected_edit(tool_name, args, _workspace_path(payload)):
             # Never block repairs to the plugin's own hooks, but a killed subagent stays blocked regardless.
             conv_id = payload.get("conversationId") or payload.get("conversation_id")
-            if tm.is_killed_subagent(conv_id):
+            if _is_killed_subagent(conv_id):
                 _emit(dict(_KILLED_SUBAGENT_DENY))
             return
         resp = sanitize_pre_tool_use_response(handle_pre_tool_use(payload))

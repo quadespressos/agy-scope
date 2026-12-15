@@ -1,5 +1,6 @@
 # AGY Scope Rules
 
-- When context reaches >=70% of the model ceiling (or >=140K), chunk large file edits (>150 lines / >16KB) into smaller `write_file` + `edit_file` steps to avoid 90s `unexpected EOF` retry loops.
-- For dev servers, watchers, or background processes, set `IsDaemon: true` on `run_command` so 30-minute idle wakeups do not evict the prompt cache.
-- When `<agy-scope>` reports urgent context (>=80% ceiling) or a cache-miss/runaway-loop streak, pause and run `/compact` or `prepare_clean_handoff`.
+- At >=70% of the model ceiling (or >=140K), split file writes/edits >150 lines or >16KB into smaller `write_file` + `edit_file` steps (avoids 90s `unexpected EOF` retries; larger ones are blocked).
+- Run dev servers/watchers with `IsDaemon: true` so idle wakeups do not evict the prompt cache.
+- When `<agy-scope>` reports urgent context or a cache-miss/runaway-loop streak, pause and run `/compact` or `prepare_clean_handoff`.
+- Read files >200 lines in `StartLine`/`EndLine` slices of <=400 lines (find targets with `rg` first); pipe test/lint/log output through `| tail -n 80` or `-q`.

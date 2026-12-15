@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import errno
+import concurrent.futures
 import hmac
 import json
 import os
 import re
 import secrets
+import signal
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -138,11 +141,13 @@ def make_handler(expected_token: str = "", default_conv_id: str = "") -> type[Ba
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(body)
 
         def _send_json(self, status: int, payload: Any) -> None:
-            body = json.dumps(payload, ensure_ascii=True).encode("utf-8")
+            # Strict JSON: a NaN/Infinity metric would make the viewer's res.json() throw.
+            body = ms.dumps_strict(payload).encode("utf-8")
             self._send_body(status, body, "application/json; charset=utf-8")
 
         def _host_ok(self) -> bool:
@@ -233,14 +238,56 @@ def make_handler(expected_token: str = "", default_conv_id: str = "") -> type[Ba
             if not isinstance(args, dict):
                 self._send_json(400, {"error": "arguments must be an object"})
                 return
+            if not _acquire_tool_slot():
+                self._send_json(503, {"error": "sidecar busy: too many tool calls in flight, retry shortly"})
+                return
             try:
-                res = ms.call_tool(name, args)
+                fut = _TOOL_EXECUTOR.submit(_run_tool_releasing_slot, name, args)
+            except RuntimeError:  # executor shut down (server stopping)
+                _release_tool_slot()
+                self._send_json(503, {"error": "sidecar shutting down"})
+                return
+            try:
+                res = fut.result(timeout=_TOOL_TIMEOUT_S)
                 self._send_json(200, res)
+            except concurrent.futures.TimeoutError:
+                self._send_json(504, {"error": f"tool timed out after {_TOOL_TIMEOUT_S:.0f}s: {name}"})
             except Exception as exc:
                 diag.record_error("sidecar:/api/tool", exc, name)
                 self._send_json(500, {"error": str(exc)})
 
     return SidecarHandler
+
+
+_TOOL_EXECUTOR = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+_TOOL_TIMEOUT_S = 15.0
+# Calls queued or running in the executor (timed-out calls keep running). Past this, answer 503 instead of
+# growing an unbounded backlog behind a wedged tool.
+_MAX_TOOLS_IN_FLIGHT = 16
+_tools_in_flight = 0
+_tools_lock = threading.Lock()
+
+
+def _acquire_tool_slot() -> bool:
+    global _tools_in_flight
+    with _tools_lock:
+        if _tools_in_flight >= _MAX_TOOLS_IN_FLIGHT:
+            return False
+        _tools_in_flight += 1
+        return True
+
+
+def _release_tool_slot() -> None:
+    global _tools_in_flight
+    with _tools_lock:
+        _tools_in_flight = max(0, _tools_in_flight - 1)
+
+
+def _run_tool_releasing_slot(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return ms.call_tool(name, args)
+    finally:
+        _release_tool_slot()
 
 
 def create_server(host: str = BIND_HOST, port: int = 0) -> ThreadingHTTPServer:
@@ -279,6 +326,14 @@ def main() -> int:
             backoff = 15.0
         time.sleep(max(0.0, min(backoff, 300.0)))
         return 2
+    def _on_sigterm(signum: int, frame: Any) -> None:  # noqa: ARG001
+        # serve_forever() runs in this (main) thread, so shutdown() must happen on another one.
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError, AttributeError):  # not main thread / unsupported platform
+        pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -289,4 +344,13 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    _rc = main()
+    with _tools_lock:
+        _wedged = _tools_in_flight > 0
+    if _wedged:
+        # Interpreter exit joins executor threads; a wedged tool call would keep a stopped sidecar alive
+        # (and block restart_policy=always). Nothing here needs flushing beyond std streams.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(_rc)
+    raise SystemExit(_rc)

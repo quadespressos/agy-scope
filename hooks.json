@@ -23,7 +23,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|enter_plan_mode|exit_plan_mode|read_file|view_file|invoke_subagent|swarm",
+        "matcher": "write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|enter_plan_mode|exit_plan_mode|read_file|view_file|invoke_subagent|swarm|run_workflow",
         "hooks": [
           {
             "type": "command",
@@ -35,7 +35,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "manage_subagents|swarm|run_command|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|read_file|view_file|enter_plan_mode|exit_plan_mode",
+        "matcher": "manage_subagents|swarm|run_workflow|run_command|search_web|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|read_file|view_file|enter_plan_mode|exit_plan_mode",
         "hooks": [
           {
             "type": "command",

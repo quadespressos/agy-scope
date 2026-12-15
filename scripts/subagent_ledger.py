@@ -98,12 +98,14 @@ def replace_with_retry(src: str | os.PathLike[str], dst: str | os.PathLike[str])
             time.sleep(_WRITE_RETRY_SLEEP_S * (attempt + 1))
 
 
-def _ledger_path(homes_fn: Callable[[], list[Path]]) -> Path:
+def _ledger_path(homes_fn: Callable[[], list[Path]], *, create: bool = True) -> Path:
+    """Ledger file in the first existing Antigravity home. ``create=False`` (read paths) never makes directories."""
     for base in homes_fn():
         if base.is_dir():
             return base / "agy_scope_killed_subagents.json"
     base = Path.home() / ".gemini" / "antigravity-insiders"
-    base.mkdir(parents=True, exist_ok=True)
+    if create:
+        base.mkdir(parents=True, exist_ok=True)
     return base / "agy_scope_killed_subagents.json"
 
 
@@ -155,6 +157,9 @@ def record_killed_subagents(
             time.sleep(_WRITE_RETRY_SLEEP_S * (attempt + 1))
 
 
+_LEDGER_READ_CACHE: dict[str, tuple[int, int, dict[str, float]]] = {}
+
+
 def is_killed_subagent(
     conversation_id: str | None,
     homes_fn: Callable[[], list[Path]],
@@ -162,6 +167,19 @@ def is_killed_subagent(
 ) -> bool:
     if not conversation_id:
         return False
-    target = ledger_file or _ledger_path(homes_fn)
-    with file_lock(str(target) + ".lock"):
-        return conversation_id in _load_ledger(target)
+    try:
+        target = ledger_file or _ledger_path(homes_fn, create=False)
+        st = target.stat()
+        key = str(target)
+        cached = _LEDGER_READ_CACHE.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            data = cached[2]
+        else:
+            with file_lock(str(target) + ".lock"):
+                data = _load_ledger(target)
+            _LEDGER_READ_CACHE[key] = (st.st_mtime_ns, st.st_size, data)
+        ts = data.get(str(conversation_id))
+        # Re-check the TTL: a long-lived process (MCP server) can hold a cached ledger past an entry's expiry.
+        return ts is not None and time.time() - ts <= _LEDGER_TTL_S
+    except OSError:
+        return False

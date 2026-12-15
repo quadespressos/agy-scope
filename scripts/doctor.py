@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+from datetime import datetime, timezone
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +23,9 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import pricing_and_cost as pc  # noqa: E402
+import storage_and_bloat as sb  # noqa: E402
 import transcript_metrics as tm  # noqa: E402
+import update_check  # noqa: E402
 
 
 def _check_node_version() -> tuple[str, str]:
@@ -43,7 +49,7 @@ def _check_hooks_health(plugin_root: Path | None = None) -> tuple[str, str]:
         return "fail", f"Missing {hooks_path}"
     try:
         data = json.loads(hooks_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:  # ValueError covers JSONDecodeError and UnicodeDecodeError
         return "fail", f"Invalid hooks.json: {exc}"
     valid_events = {"SessionStart", "PreInvocation", "PostInvocation", "PreToolUse", "PostToolUse", "Stop"}
     if not isinstance(data, dict) or not data:
@@ -199,7 +205,7 @@ def _check_plugin_110_bundle(plugin_root: Path | None = None) -> tuple[str, str]
     else:
         try:
             pdata = json.loads(plugin_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"invalid plugin.json ({exc})")
             pdata = None
         if isinstance(pdata, dict):
@@ -227,7 +233,7 @@ def _check_plugin_110_bundle(plugin_root: Path | None = None) -> tuple[str, str]
     else:
         try:
             hdata = json.loads(hooks_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"invalid hooks.json ({exc})")
             hdata = None
         if isinstance(hdata, dict) and hdata:
@@ -261,7 +267,7 @@ def _check_plugin_110_bundle(plugin_root: Path | None = None) -> tuple[str, str]
     else:
         try:
             mdata = json.loads(mcp_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             errors.append(f"invalid mcp_config.json ({exc})")
             mdata = None
         if isinstance(mdata, dict):
@@ -337,7 +343,7 @@ def _check_gemini_api_and_credits(home: Path | None = None) -> tuple[str, str]:
 
     gemini_dir = home_dir / ".gemini"
     settings_path = gemini_dir / "settings.json"
-    if settings_path.is_file():
+    if _is_file_safe(settings_path):
         try:
             sdata = json.loads(settings_path.read_text(encoding="utf-8"))
             if isinstance(sdata, dict):
@@ -351,10 +357,10 @@ def _check_gemini_api_and_credits(home: Path | None = None) -> tuple[str, str]:
                     signals.append(f"CLI auth={auth_type.strip()}")
                 else:
                     signals.append("~/.gemini/settings.json present")
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             warnings.append(f"could not parse {settings_path}")
 
-    if (gemini_dir / "oauth_creds.json").is_file():
+    if _is_file_safe(gemini_dir / "oauth_creds.json"):
         signals.append("CLI OAuth creds present")
 
     if warnings:
@@ -365,7 +371,280 @@ def _check_gemini_api_and_credits(home: Path | None = None) -> tuple[str, str]:
     return "ok", "No personal GEMINI_API_KEY/GOOGLE_API_KEY env var set (using default Antigravity/OAuth session)"
 
 
-def run_doctor(workspace: str | None = None) -> dict[str, Any]:
+_TURBO_KNOWN_CULPRITS = ("orca-status", "wt-agent-hooks")
+
+
+def _is_file_safe(p: Path) -> bool:
+    """Path.is_file() that treats permission/loop errors as "not a file" instead of raising."""
+    try:
+        return p.is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _disabled_plugin_names(base: Path) -> set[str]:
+    """Plugins explicitly disabled (``"enabled": false``) in ~/.gemini/config/config.json."""
+    cfg = base / "config" / "config.json"
+    try:
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    plugins = data.get("plugins") if isinstance(data, dict) else None
+    if not isinstance(plugins, dict):
+        return set()
+    return {
+        str(name)
+        for name, meta in plugins.items()
+        if isinstance(meta, dict) and meta.get("enabled") is False
+    }
+
+
+def _matcher_hits_update_focus(matcher: str) -> bool:
+    if matcher in ("*", ".*"):
+        return True
+    if not matcher:
+        return False
+    if "update_focus" in matcher:
+        return True
+    try:
+        return bool(re.fullmatch(matcher, "update_focus"))
+    except re.error:
+        return False
+
+
+def _check_turbo_hook_conflicts(home: Path | None = None) -> tuple[str, str]:
+    """Detect third-party PreToolUse wildcard/update_focus hooks that break Turbo Mode."""
+    base = home if home is not None else (Path.home() / ".gemini")
+    candidates: list[Path] = []
+    top_hooks = base / "config" / "hooks.json"
+    if _is_file_safe(top_hooks) and not top_hooks.is_symlink():
+        candidates.append(top_hooks)
+    plugins_dir = base / "config" / "plugins"
+    disabled = _disabled_plugin_names(base)
+    skipped_disabled: list[str] = []
+    try:
+        plugins_ok = plugins_dir.is_dir() and not plugins_dir.is_symlink()
+    except OSError:
+        plugins_ok = False
+    if plugins_ok:
+        for hp in sorted(plugins_dir.glob("*/hooks.json")):
+            if hp.parent.name == "agy-scope":
+                continue
+            if hp.parent.name in disabled:
+                skipped_disabled.append(hp.parent.name)
+                continue
+            if _is_file_safe(hp) and not hp.is_symlink():
+                candidates.append(hp)
+
+    conflicts: list[str] = []
+    seen: set[str] = set()
+    for hooks_path in candidates:
+        try:
+            data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):  # unreadable, non-UTF-8 or malformed third-party file
+            continue
+        if not isinstance(data, dict):
+            continue
+
+        pre_entries: list[Any] = []
+        if isinstance(data.get("PreToolUse"), list):
+            pre_entries.extend(data["PreToolUse"])
+        for val in data.values():
+            if isinstance(val, dict) and isinstance(val.get("PreToolUse"), list):
+                pre_entries.extend(val["PreToolUse"])
+
+        path_lower = str(hooks_path).lower()
+        is_plugin = hooks_path.parent.parent.name == "plugins"
+        label = hooks_path.parent.name if is_plugin else str(hooks_path)
+
+        for entry in pre_entries:
+            if not isinstance(entry, dict):
+                continue
+            entry_matcher = entry.get("matcher")
+            sub_hooks = entry.get("hooks") if isinstance(entry.get("hooks"), list) else [entry]
+            for h in sub_hooks:
+                if not isinstance(h, dict):
+                    continue
+                cmd = str(h.get("command") or "")
+                cmd_lower = cmd.lower()
+                if "agy-scope" in cmd_lower or "agy_scope" in cmd_lower:
+                    continue
+                raw_matcher = h.get("matcher") if h.get("matcher") is not None else entry_matcher
+                matcher = str(raw_matcher).strip() if raw_matcher is not None else ""
+
+                culprits: list[str] = []
+                for culprit in _TURBO_KNOWN_CULPRITS:
+                    if culprit in cmd_lower or culprit in path_lower:
+                        culprits.append(culprit)
+                if re.search(r"\bask\b", cmd_lower):
+                    culprits.append("references 'ask'")
+
+                if _matcher_hits_update_focus(matcher) or (matcher == "" and culprits):
+                    tag = f" [{', '.join(culprits)}]" if culprits else ""
+                    desc = f"{label} ({hooks_path}, matcher={matcher or '<omitted>'}){tag}"
+                    if desc not in seen:
+                        seen.add(desc)
+                        conflicts.append(desc)
+
+    if conflicts:
+        return (
+            "warn",
+            f"Found {len(conflicts)} third-party PreToolUse wildcard/update_focus hook(s) conflicting with Turbo Mode: "
+            f"{'; '.join(conflicts)}. Remediation: disable that plugin in Customizations -> Installed, or edit its "
+            "hooks.json to narrow the PreToolUse matcher (exclude update_focus) / move it to PostToolUse, or make "
+            'the hook return {"decision":"allow"} so Turbo Mode stops prompting on update_focus.',
+        )
+    skipped_note = f"; skipped disabled plugin(s): {', '.join(skipped_disabled)}" if skipped_disabled else ""
+    return (
+        "ok",
+        f"No conflicting third-party PreToolUse wildcard/update_focus hooks detected "
+        f"(scanned {len(candidates)} hooks.json file(s){skipped_note})",
+    )
+
+
+def _check_ssd_write_amp(homes: list[Path]) -> tuple[str, str]:
+    """Surface large task-*.log files and stuck Squirrel archives that cause SSD write amplification."""
+    findings = sb.scan_write_amp_warnings(homes)
+    # A large task log only amplifies writes while it is still being rewritten; logs untouched for
+    # longer than the active window are just disk usage, so they never raise a WARN on their own.
+    warnings = [w for w in findings if w.get("active", True)]
+    stale = [w for w in findings if not w.get("active", True)]
+    stale_note = ""
+    if stale:
+        stale_mb = sum(float(w.get("mb") or 0.0) for w in stale)
+        stale_note = (
+            f"{len(stale)} large idle task log(s) ({stale_mb:.1f} MB, untouched > "
+            f"{sb.TASK_LOG_ACTIVE_WINDOW_SEC / 3600:.0f}h) are not being rewritten; they only use disk space "
+            "and can be deleted manually while Antigravity is closed"
+        )
+    if warnings:
+        summary = "; ".join(w["detail"] for w in warnings[:4])
+        if len(warnings) > 4:
+            summary += f" (+{len(warnings) - 4} more)"
+        return (
+            "warn",
+            f"SSD write-amplification risk ({len(warnings)} active finding(s)): {summary}. "
+            "Note: Antigravity v2.40.0/v2.41.0 has a known O_TRUNC task-log rewrite regression. "
+            "Remediation: update Antigravity past v2.41.0; then quit Antigravity and manually delete the listed "
+            ".system_generated/tasks/task-*.log files or stuck Squirrel pending/Antigravity.zip archives "
+            "(AGY Scope never deletes files itself)."
+            + (f" Also: {stale_note}." if stale_note else ""),
+        )
+    if stale_note:
+        return "ok", f"No active write-amplification detected; {stale_note}"
+    return (
+        "ok",
+        "No large task-*.log files or stuck Squirrel pending/Antigravity.zip write-amp risks detected",
+    )
+
+
+def _check_runtime_env(env: Mapping[str, str] | None = None) -> tuple[str, str]:
+    """Check for injected local MITM proxy env vars and unsafe '!' in Windows USERPROFILE (#213986)."""
+    env_map = os.environ if env is None else env
+    issues: list[str] = []
+
+    local_proxies: list[str] = []
+    for key in ("http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"):
+        val = env_map.get(key) or ""
+        if "127.0.0.1" in val:
+            safe_val = re.sub(r"://[^/@]+@", "://***@", val)
+            local_proxies.append(f"{key}={safe_val}")
+
+    cert_markers: list[str] = []
+    if env_map.get("NODE_EXTRA_CA_CERTS"):
+        cert_markers.append(f"NODE_EXTRA_CA_CERTS={env_map['NODE_EXTRA_CA_CERTS']}")
+    for k, v in env_map.items():
+        if "proxy_cert_" in k.lower() or "proxy_cert_" in str(v).lower():
+            marker = f"{k}={v}"
+            if marker not in cert_markers:
+                cert_markers.append(marker)
+
+    if local_proxies and cert_markers:
+        issues.append(
+            f"Injected local MITM proxy env vars detected ({', '.join(local_proxies)}; "
+            f"cert: {', '.join(cert_markers[:3])}) — may intercept or break TLS/API requests"
+        )
+
+    userprofile = env_map.get("USERPROFILE") or ""
+    if "!" in userprofile:
+        issues.append(
+            f"USERPROFILE contains '!' ({userprofile!r}) — triggers Windows shell-injection/delayed-expansion "
+            "bug (#213986); avoid '!' in Windows profile paths or use a clean profile"
+        )
+
+    if issues:
+        return "warn", "; ".join(issues)
+    return "ok", "No injected local MITM proxy env vars or unsafe '!' in USERPROFILE detected"
+
+
+def snapshot_language_server_log(log_path: Path, backup_dir: Path | None = None) -> Path | None:
+    """Copy language_server.log to a timestamped backup before Electron truncates it on restart."""
+    src = Path(log_path)
+    try:
+        if src.is_symlink() or not src.is_file():
+            return None
+        dest_dir = Path(backup_dir) if backup_dir is not None else (src.parent / "log_snapshots")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
+        dest = dest_dir / f"{src.stem}-{stamp}{src.suffix}"
+        shutil.copy2(src, dest)
+        return dest
+    except OSError:
+        return None
+
+
+def _guarded(fn: Any, *args: Any, **kwargs: Any) -> tuple[str, str]:
+    """Run one check; an unexpected exception becomes a WARN instead of crashing the whole report."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:  # pragma: no cover - exercised via tests with a patched check
+        name = getattr(fn, "__name__", "check").lstrip("_")
+        return "warn", f"{name} crashed ({type(exc).__name__}: {exc}); please report this at the AGY Scope repo"
+
+
+def _is_dir_safe(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _exists_safe(p: Path) -> bool:
+    try:
+        return p.exists() or p.is_symlink()
+    except (OSError, ValueError):
+        return False
+
+
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_WARN_STRICT = 2
+
+
+def _check_plugin_version(check_updates: bool = False) -> tuple[str, str]:
+    """Installed AGY Scope version vs the newest release (network only with --check-updates)."""
+    if check_updates:
+        result = update_check.check_now()
+        if result.get("error"):
+            return "warn", update_check.format_result(result)
+        return ("warn" if result.get("update_available") else "ok"), update_check.format_result(result)
+    current = update_check.installed_version()
+    status = update_check.cached_status()
+    if status and status["update_available"]:
+        return "warn", (
+            f"v{current} installed; v{status['latest']} is available. Update with install.sh "
+            "(install.ps1 on Windows); see CHANGELOG.md."
+        )
+    hint = update_check.stale_install_hint()
+    if hint and not update_check._env_on(update_check.OPT_IN_ENV):
+        return "ok", f"v{current}. {hint}"
+    if status and status.get("checked_at"):
+        age_d = max(0.0, (time.time() - float(status["checked_at"])) / 86400)
+        return "ok", f"v{current} (up to date as of {age_d:.0f}d ago; run with --check-updates to re-check)"
+    return "ok", f"v{current} (run `doctor.py --check-updates` to check for a newer release)"
+
+
+def run_doctor(workspace: str | None = None, *, check_updates: bool = False) -> dict[str, Any]:
     checks: list[dict[str, str]] = []
 
     py_ok = sys.version_info >= (3, 10)
@@ -375,7 +654,7 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
         "detail": f"Python {platform.python_version()} ({sys.executable})"
         + ("" if py_ok else " — Python 3.10+ required"),
     })
-    launcher_status, launcher_detail = _check_python_launcher()
+    launcher_status, launcher_detail = _guarded(_check_python_launcher)
     checks.append({"name": "python_launcher", "status": launcher_status, "detail": launcher_detail})
 
     # Config files
@@ -406,7 +685,10 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
     })
 
     # Antigravity homes & active transcript discovery
-    homes = [h for h in tm.candidate_antigravity_homes() if h.is_dir()]
+    try:
+        homes = [h for h in tm.candidate_antigravity_homes() if _is_dir_safe(h)]
+    except Exception:
+        homes = []
     recent: list[dict[str, Any]] = []
     if homes:
         try:
@@ -415,6 +697,8 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
             recent = []
         freshest = recent[0].get("transcript_path") or recent[0].get("conversation_id") if recent else None
         detail = f"{len(homes)} home(s): {', '.join(str(h) for h in homes[:3])}"
+        if len(homes) > 3:
+            detail += f" (+{len(homes) - 3} more)"
         if freshest:
             detail += f" | latest session: {freshest}"
         checks.append({"name": "antigravity_homes", "status": "ok", "detail": detail})
@@ -426,7 +710,7 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
         })
 
     # Deprecated model check
-    dep_status, dep_detail = _check_model_deprecations(homes, recent=recent)
+    dep_status, dep_detail = _guarded(_check_model_deprecations, homes, recent=recent)
     checks.append({"name": "model_deprecations", "status": dep_status, "detail": dep_detail})
 
     # Rule bloat snapshot
@@ -444,9 +728,43 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
     except Exception as exc:
         checks.append({"name": "rule_bloat", "status": "warn", "detail": f"Could not audit rules: {exc}"})
 
+    # MCP tool-bloat snapshot
+    try:
+        tb = tm.audit_tool_bloat(workspace)
+        eager_n = len(tb.get("eager_tools") or [])
+        idle_n = len(tb.get("idle_servers") or [])
+        srv_n = int(tb.get("server_count") or 0)
+        tb_status = "warn" if (eager_n > 2 or tb.get("exceeds_budget")) else "ok"
+        checks.append({
+            "name": "mcp_tool_bloat",
+            "status": tb_status,
+            "detail": f"{srv_n} MCP server(s), {eager_n} eager tool(s), {idle_n} idle server(s)",
+        })
+    except Exception as exc:
+        checks.append({"name": "mcp_tool_bloat", "status": "warn", "detail": f"Could not audit MCP tool bloat: {exc}"})
+
+    # Upstream tracker staleness check
+    try:
+        state_path = Path(__file__).resolve().parent.parent / "docs" / "upstream-tracker" / "state.json"
+        if state_path.is_file():
+            age_days = (time.time() - state_path.stat().st_mtime) / 86400.0
+            checks.append({
+                "name": "upstream_sync",
+                "status": "warn" if age_days > 7.0 else "ok",
+                "detail": f"Upstream tracker last synced {age_days:.1f}d ago ({state_path.name})",
+            })
+        else:
+            checks.append({
+                "name": "upstream_sync",
+                "status": "warn",
+                "detail": "Upstream tracker state.json missing; run python3 scripts/sync_upstream_docs.py",
+            })
+    except Exception as exc:
+        checks.append({"name": "upstream_sync", "status": "warn", "detail": f"Could not check upstream sync: {exc}"})
+
     # Legacy plugin coexistence check
     legacy_dir = Path.home() / ".gemini" / "config" / "plugins" / "antigravity-context-guard"
-    if legacy_dir.exists():
+    if _exists_safe(legacy_dir):
         checks.append({
             "name": "legacy_plugin",
             "status": "warn",
@@ -464,7 +782,7 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
 
     # Hooks kill-switch check
     env_disabled = os.environ.get("AGY_HOOKS_DISABLED") == "1"
-    kill_files = [str(h / "hooks_disabled") for h in homes if (h / "hooks_disabled").exists()]
+    kill_files = [str(h / "hooks_disabled") for h in homes if _exists_safe(h / "hooks_disabled")]
     if env_disabled or kill_files:
         reasons: list[str] = []
         if env_disabled:
@@ -484,24 +802,41 @@ def run_doctor(workspace: str | None = None) -> dict[str, Any]:
         })
 
     # Hooks health lint
-    h_status, h_detail = _check_hooks_health()
+    h_status, h_detail = _guarded(_check_hooks_health)
     checks.append({"name": "hooks_health", "status": h_status, "detail": h_detail})
 
+    # Third-party Turbo Mode wildcard hook conflicts
+    th_status, th_detail = _guarded(_check_turbo_hook_conflicts)
+    checks.append({"name": "turbo_hook_conflicts", "status": th_status, "detail": th_detail})
+
+    # SSD write-amplification watchdog (large task-*.log & Squirrel pending/Antigravity.zip)
+    wa_status, wa_detail = _guarded(_check_ssd_write_amp, homes)
+    checks.append({"name": "ssd_write_amp", "status": wa_status, "detail": wa_detail})
+
+    # Runtime proxy & Windows USERPROFILE path checks
+    re_status, re_detail = _guarded(_check_runtime_env)
+    checks.append({"name": "runtime_env", "status": re_status, "detail": re_detail})
+
     # Agent Plugins 1.1.0 manifest/hooks/MCP config validity
-    p110_status, p110_detail = _check_plugin_110_bundle()
+    p110_status, p110_detail = _guarded(_check_plugin_110_bundle)
     checks.append({"name": "plugin_110_manifest", "status": p110_status, "detail": p110_detail})
 
     # Personal Gemini API key / CLI credits configuration (never fails report["ok"])
-    g_status, g_detail = _check_gemini_api_and_credits()
+    g_status, g_detail = _guarded(_check_gemini_api_and_credits)
     checks.append({"name": "gemini_api_credits", "status": g_status, "detail": g_detail})
 
+    v_status, v_detail = _guarded(_check_plugin_version, check_updates)
+    checks.append({"name": "agy_scope_version", "status": v_status, "detail": v_detail})
+
     # Optional Node check for titlebar companion
-    n_status, n_detail = _check_node_version()
+    n_status, n_detail = _guarded(_check_node_version)
     checks.append({"name": "node_titlebar", "status": n_status, "detail": n_detail})
 
     has_fail = any(c["status"] == "fail" for c in checks)
     return {
         "ok": not has_fail,
+        "fail_count": sum(1 for c in checks if c["status"] == "fail"),
+        "warn_count": sum(1 for c in checks if c["status"] == "warn"),
         "platform": platform.platform(),
         "wsl": bool(os.environ.get("WSL_DISTRO_NAME")),
         "checks": checks,
@@ -512,18 +847,43 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="AGY Scope environment and plugin self-check.")
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     parser.add_argument("--workspace", default=None, help="Optional workspace path for rule bloat audit")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help=f"Exit {EXIT_WARN_STRICT} when there are warnings but no failures (default: warnings exit 0)",
+    )
+    parser.add_argument(
+        "--check-updates",
+        action="store_true",
+        help="Check online for a newer AGY Scope release (the only doctor option that uses the network)",
+    )
+    parser.epilog = (
+        f"Exit codes: {EXIT_OK} = pass (warnings allowed unless --strict), {EXIT_FAIL} = at least one FAIL, "
+        f"{EXIT_WARN_STRICT} = warnings only with --strict."
+    )
     args = parser.parse_args(argv)
 
-    report = run_doctor(workspace=args.workspace)
+    report = run_doctor(workspace=args.workspace, check_updates=args.check_updates)
+    if not report["ok"]:
+        rc = EXIT_FAIL
+    elif args.strict and report.get("warn_count"):
+        rc = EXIT_WARN_STRICT
+    else:
+        rc = EXIT_OK
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps({**report, "exit_code": rc}, indent=2))
     else:
         print(f"AGY Scope Doctor — {report['platform']}" + (" (WSL)" if report["wsl"] else ""))
         for c in report["checks"]:
             tag = c["status"].upper().ljust(4)
             print(f"  [{tag}] {c['name']}: {c['detail']}")
-        print("\nStatus:", "PASS" if report["ok"] else "FAIL")
-    return 0 if report["ok"] else 1
+        warn_n = int(report.get("warn_count") or 0)
+        fail_n = int(report.get("fail_count") or 0)
+        counts = ", ".join(
+            part for part in (f"{fail_n} fail(s)" if fail_n else "", f"{warn_n} warning(s)" if warn_n else "") if part
+        )
+        print("\nStatus:", ("PASS" if report["ok"] else "FAIL") + (f" ({counts})" if counts else ""))
+    return rc
 
 
 if __name__ == "__main__":

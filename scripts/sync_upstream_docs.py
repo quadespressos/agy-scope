@@ -27,6 +27,7 @@ import datetime as dt
 import email.utils
 import gzip
 import hashlib
+import html
 import io
 import json
 import os
@@ -409,7 +410,10 @@ def fetch_url(url: str, timeout: int = 15) -> str:
             if len(raw) > MAX_FETCH_BYTES:
                 raise ValueError(f"decompressed response exceeds {MAX_FETCH_BYTES} bytes")
         charset = resp.headers.get_content_charset() or "utf-8"
-        return raw.decode(charset, errors="replace")
+        try:
+            return raw.decode(charset, errors="replace")
+        except LookupError:  # bogus/unknown charset label from the server
+            return raw.decode("utf-8", errors="replace")
 
 
 # ---------------------------------------------------------------------------
@@ -823,8 +827,34 @@ def parse_releases_json(content: str, max_entries: int = 20) -> list[dict[str, A
 
 def _strip_html(text: str) -> str:
     cleaned = re.sub(r"<[^>]+>", " ", text or "")
+    cleaned = html.unescape(cleaned)  # "&amp;" / "&#8217;" etc. -> text (md_text re-escapes on render)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)  # tags that were entity-escaped in the feed
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:260]
+
+
+def _atom_entry_link(elem: Any) -> str:
+    """Pick an Atom entry's article URL: rel="alternate" (or no rel) beats self/edit/replies links."""
+    links = elem.findall("{http://www.w3.org/2005/Atom}link")
+    best = ""
+    for link_el in links:
+        href = (link_el.attrib.get("href") or "").strip()
+        if not href:
+            continue
+        rel = (link_el.attrib.get("rel") or "alternate").strip().lower()
+        if rel == "alternate":
+            return href
+        if not best:
+            best = href
+    return best
+
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+
+def term_safe(value: Any) -> str:
+    """Strip control characters (ANSI escapes etc.) from untrusted text before printing to a terminal."""
+    return _CONTROL_CHARS_RE.sub("", str(value))
 
 
 def _normalize_date(raw: str) -> str:
@@ -863,8 +893,7 @@ def parse_rss_or_atom(
     for elem in items:
         if is_atom:
             title = (elem.findtext("{http://www.w3.org/2005/Atom}title") or "").strip()
-            link_el = elem.find("{http://www.w3.org/2005/Atom}link")
-            url = (link_el.attrib.get("href", "") if link_el is not None else "").strip()
+            url = _atom_entry_link(elem)
             pub = (
                 elem.findtext("{http://www.w3.org/2005/Atom}published")
                 or elem.findtext("{http://www.w3.org/2005/Atom}updated")
@@ -963,6 +992,12 @@ def fetch_github_repo_state(repo_meta: dict[str, str]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _require_nonempty(parsed: Any, what: str) -> Any:
+    if not parsed:
+        raise ValueError(f"no {what} parsed (unexpected response format)")
+    return parsed
+
+
 def collect_live_state() -> dict[str, Any]:
     """Fetch all upstream sources concurrently and build a normalized state dict."""
     state: dict[str, Any] = {
@@ -1012,14 +1047,17 @@ def collect_live_state() -> dict[str, Any]:
             kind, key, meta = futures[fut]
             try:
                 res = fut.result()
+                # An empty parse of a source that always has content means the upstream format changed
+                # or a soft-error page was served; treat it as a fetch error so the previous snapshot is
+                # preserved instead of reporting every doc/release as removed.
                 if kind == "llms":
-                    state["docs"][key] = parse_llms_txt(res)
+                    state["docs"][key] = _require_nonempty(parse_llms_txt(res), "doc links")
                 elif kind == "changelog":
-                    state["changelog"].update(parse_changelog_md(res))
+                    state["changelog"].update(_require_nonempty(parse_changelog_md(res), "changelog releases"))
                 elif kind == "gemini_changelog":
-                    state["changelog"].update(parse_gemini_changelog_md(res))
+                    state["changelog"].update(_require_nonempty(parse_gemini_changelog_md(res), "changelog entries"))
                 elif kind == "releases_json":
-                    state["app_releases"] = parse_releases_json(res)
+                    state["app_releases"] = _require_nonempty(parse_releases_json(res), "releases")
                 elif kind == "rss":
                     state["rss_posts"][key] = parse_rss_or_atom(
                         res,
@@ -1582,7 +1620,7 @@ def main(argv: list[str] | None = None) -> int:
         if live_state["errors"]:
             print(f"  Warnings ({len(live_state['errors'])} fetch errors):")
             for err in live_state["errors"]:
-                print(f"    - {err['kind']}:{err['source']} -> {err['error']}")
+                print(term_safe(f"    - {err['kind']}:{err['source']} -> {err['error']}"))
 
         items = diff["action_items"]
         if args.critical_only:
@@ -1591,7 +1629,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  Prioritized agy-scope action items ({len(items)}):")
             for it in items[:15]:
                 targets = ", ".join(it["targets"][:3])
-                print(f"    [{it['priority']}] {it['title']} -> {targets}")
+                print(term_safe(f"    [{it['priority']}] {it['title']} -> {targets}"))
 
         if not args.check and not args.dry_run:
             print(f"  Wrote: {state_path}, {catalog_path}, {updates_path}")

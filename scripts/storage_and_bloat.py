@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -12,6 +13,12 @@ ALWAYS_ON_RULES_BUDGET_TOKENS = 20_000
 ALWAYS_ON_RULES_DEMOTION_WARN_TOKENS = 16_000
 RULES_FILE_READ_CAP_BYTES = 256 * 1024
 MCP_CONFIG_READ_CAP_BYTES = 1024 * 1024
+TASK_LOG_WRITE_AMP_BYTES = 5 * 1024 * 1024  # 5 MB
+TASK_LOG_RECENT_LARGE_BYTES = 2 * 1024 * 1024  # 2 MB when recently modified
+TASK_LOG_RECENT_WINDOW_SEC = 600.0
+# The O_TRUNC regression rewrites a log only while its task is running; a large log whose mtime is
+# older than this is reported as idle disk usage ("active": False) rather than live write-amplification.
+TASK_LOG_ACTIVE_WINDOW_SEC = 24 * 3600.0
 
 
 def _gemini_base_dir() -> Path:
@@ -360,6 +367,131 @@ def _dir_size_and_count(
     return (total, count, top, truncated) if include_truncated else (total, count, top)
 
 
+def scan_write_amp_warnings(
+    roots: list[Path],
+    *,
+    caches_dir: Path | None = None,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """Inspect brain `.system_generated/tasks/task-*.log` files and macOS Squirrel pending updates
+    for SSD write-amplification risks (e.g. v2.40.0/v2.41.0 O_TRUNC task-log rewrites)."""
+    ts_now = time.time() if now is None else now
+    warnings: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    # Overlapping homes (a symlinked home, a bind mount, WSL /mnt/c vs. a Linux alias) expose the
+    # same file under different paths; dedupe on (st_dev, st_ino) so it is reported only once.
+    seen_inodes: set[tuple[int, int]] = set()
+
+    def _already_seen(st: os.stat_result) -> bool:
+        if not st.st_ino:  # some filesystems report 0; fall back to path dedupe only
+            return False
+        key = (st.st_dev, st.st_ino)
+        if key in seen_inodes:
+            return True
+        seen_inodes.add(key)
+        return False
+
+    for root in roots:
+        brain_dir = root / "brain"
+        if brain_dir.is_symlink() or not brain_dir.is_dir():
+            continue
+        try:
+            with os.scandir(brain_dir) as conv_it:
+                conv_entries = list(conv_it)
+        except OSError:
+            continue
+        for conv in conv_entries:
+            try:
+                if conv.is_symlink() or not conv.is_dir(follow_symlinks=False):
+                    continue
+                tasks_dir = Path(conv.path) / ".system_generated" / "tasks"
+                if tasks_dir.is_symlink() or not tasks_dir.is_dir():
+                    continue
+                with os.scandir(tasks_dir) as task_it:
+                    for entry in task_it:
+                        if not (entry.name.startswith("task-") and entry.name.endswith(".log")):
+                            continue
+                        try:
+                            if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        age_sec = max(0.0, ts_now - st.st_mtime)
+                        is_large = st.st_size >= TASK_LOG_WRITE_AMP_BYTES
+                        is_recent_large = (
+                            st.st_size >= TASK_LOG_RECENT_LARGE_BYTES
+                            and age_sec <= TASK_LOG_RECENT_WINDOW_SEC
+                        )
+                        if not (is_large or is_recent_large):
+                            continue
+                        path_str = str(Path(entry.path))
+                        if path_str in seen_paths or _already_seen(st):
+                            continue
+                        seen_paths.add(path_str)
+                        mb = round(st.st_size / (1024 * 1024), 2)
+                        active = age_sec <= TASK_LOG_ACTIVE_WINDOW_SEC
+                        warnings.append({
+                            "kind": "task_log_write_amp",
+                            "path": path_str,
+                            "conversation_id": conv.name,
+                            "mb": mb,
+                            "age_sec": round(age_sec, 1),
+                            "active": active,
+                            "detail": (
+                                f"Large task log {entry.name} ({mb:.2f} MB) in {conv.name} "
+                                + (
+                                    "(possible v2.40.0/v2.41.0 O_TRUNC full-file rewrite write-amplification)"
+                                    if active
+                                    else f"(idle {age_sec / 86400:.1f}d; disk usage only, not being rewritten)"
+                                )
+                            ),
+                        })
+            except OSError:
+                continue
+
+    # Check macOS Squirrel pending/Antigravity.zip update archive if ~/Library/Caches exists
+    cdir = caches_dir if caches_dir is not None else (Path.home() / "Library" / "Caches")
+    if not cdir.is_symlink() and cdir.is_dir():
+        candidates: list[Path] = [cdir / "pending" / "Antigravity.zip"]
+        try:
+            with os.scandir(cdir) as cache_it:
+                for entry in cache_it:
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        candidates.append(Path(entry.path) / "pending" / "Antigravity.zip")
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        for zip_path in candidates:
+            try:
+                if zip_path.parent.is_symlink() or zip_path.is_symlink() or not zip_path.is_file():
+                    continue
+                st = zip_path.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            path_str = str(zip_path)
+            if path_str in seen_paths or _already_seen(st):
+                continue
+            seen_paths.add(path_str)
+            mb = round(st.st_size / (1024 * 1024), 2)
+            warnings.append({
+                "kind": "squirrel_pending_update",
+                "path": path_str,
+                "mb": mb,
+                "active": True,
+                "detail": (
+                    f"Stuck Squirrel updater archive {zip_path} ({mb:.2f} MB) — "
+                    "repeated auto-update retries can cause SSD write amplification"
+                ),
+            })
+
+    warnings.sort(key=lambda w: float(w.get("mb") or 0.0), reverse=True)
+    return warnings
+
+
 def inspect_storage_bloat(homes_fn: Callable[[], list[Path]]) -> dict[str, Any]:
     """Inspect disk footprint of Antigravity brain, browser_recordings, and conversations (read-only)."""
     root: Path | None = None
@@ -368,7 +500,7 @@ def inspect_storage_bloat(homes_fn: Callable[[], list[Path]]) -> dict[str, Any]:
             root = cand
             break
     if root is None:
-        return {"found": False, "total_mb": 0.0, "areas": [], "truncated": False}
+        return {"found": False, "total_mb": 0.0, "areas": [], "truncated": False, "write_amp_warnings": []}
 
     areas: list[dict[str, Any]] = []
     total_bytes = 0
@@ -378,10 +510,12 @@ def inspect_storage_bloat(homes_fn: Callable[[], list[Path]]) -> dict[str, Any]:
         total_bytes += sz
         any_truncated = any_truncated or trunc
         areas.append({"name": name, "mb": round(sz / (1024 * 1024), 2), "files": cnt, "top": top, "truncated": trunc})
+    write_amp_warnings = scan_write_amp_warnings([root])
     return {
         "found": True,
         "root": str(root),
         "total_mb": round(total_bytes / (1024 * 1024), 2),
         "areas": areas,
         "truncated": any_truncated,
+        "write_amp_warnings": write_amp_warnings,
     }

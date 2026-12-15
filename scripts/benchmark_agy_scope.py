@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import time
@@ -642,9 +643,36 @@ def _bench_kpi4_mcp_resilience(tmp: Path) -> dict[str, Any]:
     }
 
 
+@contextlib.contextmanager
+def _isolated_state(tmp: Path) -> Any:
+    """Point every home/DB lookup at tmp for the duration of the benchmark.
+
+    Without this, analyze_transcript() and the MCP tools fell back to the real Antigravity home: the run
+    created plugin_data/agy-scope/agy_scope_stats.db there and read live quota snapshots/pricing overrides,
+    contradicting the "zero side effects on live state" contract and making results machine-dependent.
+    """
+    from unittest import mock
+
+    home = tmp / "isolated_home"
+    home.mkdir(parents=True, exist_ok=True)
+    plugin_data = home / "plugin_data" / "agy-scope"
+    plugin_data.mkdir(parents=True, exist_ok=True)
+    env = {
+        "ANTIGRAVITY_HOME": str(home),
+        "PLUGIN_DATA": str(plugin_data),
+        "AGY_SCOPE_NO_WSL_DISCOVERY": "1",
+        "AGY_SCOPE_NO_BACKGROUND_REFRESH": "1",
+    }
+    with (
+        mock.patch.dict(os.environ, env),
+        mock.patch.object(tm, "candidate_antigravity_homes", lambda: [home]),
+    ):
+        yield home
+
+
 def run_benchmark() -> dict[str, Any]:
-    """Run all 4 KPI benchmarks in an isolated TemporaryDirectory and return results."""
-    with tempfile.TemporaryDirectory() as td:
+    """Run all KPI benchmarks in an isolated TemporaryDirectory and return results."""
+    with tempfile.TemporaryDirectory() as td, _isolated_state(Path(td)):
         tmp = Path(td)
         kpi1 = _bench_kpi1_anomaly_detection(tmp)
         kpi2 = _bench_kpi2_telemetry_learner(tmp)
@@ -709,6 +737,8 @@ def main() -> int:
             f"(file={k3['file_size_mb']} MB, bounded_analyze={k3['bounded_analyze_ms']} ms)"
         )
         print(f"KPI4 MCP Resilience: score={k4['resilience_score']} ({k4['passed_checks']}/{k4['total_checks']})")
+        k5 = results["kpi5_teamwork_loop_thrash"]
+        print(f"KPI5 Teamwork Loop Thrash: accuracy={k5['accuracy']} ({k5['passed_checks']}/{k5['total_checks']})")
     return 0
 
 

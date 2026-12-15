@@ -6,6 +6,7 @@ import json
 import os
 import re
 import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,7 +16,9 @@ _MODEL_PRICING: list[tuple[tuple[str, ...], tuple[float, float, float, str]]] = 
     (("3.5-flash-lite", "3.5_flash_lite"), (0.30, 0.03, 2.50, "Gemini 3.5 Flash-Lite")),
     (("flash-lite", "flash_lite"), (0.10, 0.025, 0.40, "Flash Lite")),
     (("3.8-flash", "gemini-3.8-flash", "3.6-flash", "gemini-3.6-flash"), (0.75, 0.075, 3.75, "Gemini 3.8 Flash")),
-    (("omni-1.2-flash", "gemini-omni-1.2-flash", "omni-flash"), (1.50, 0.15, 9.00, "Gemini Omni 1.2 Flash")),
+    # "gemini-omni" catches other Omni versions (gemini-omni-1.1-flash auto-routes to 1.2) before the generic
+    # "flash" key below would price them at a fifth of the Omni rate.
+    (("omni-1.2-flash", "gemini-omni-1.2-flash", "omni-flash", "gemini-omni"), (1.50, 0.15, 9.00, "Gemini Omni 1.2 Flash")),
     (("flash",), (0.30, 0.075, 2.50, "Flash")),
     (("4-live-translate", "gemini-4-live-translate"), (3.50, 0.35, 21.00, "Gemini 4 Live Translate")),
     (("4-live", "gemini-4-live"), (0.75, 0.075, 4.50, "Gemini 4 Live")),
@@ -131,6 +134,20 @@ _DEPRECATED_MODELS: tuple[tuple[str, tuple[str, ...], dict[str, Any]], ...] = (
             ),
         },
     ),
+    (
+        "gemini-omni-1.1-flash",
+        (),
+        {
+            "model": "gemini-omni-1.1-flash",
+            "status": "deprecated",
+            "shutdown_date": "2026-12-10",
+            "replacement": "gemini-omni-1.2-flash",
+            "auto_routes": True,
+            "message": (
+                "gemini-omni-1.1-flash was deprecated on 2026-12-10 and automatically routes to gemini-omni-1.2-flash."
+            ),
+        },
+    ),
 )
 
 # Claude first-party API USD per 1M tokens, resolved by parsed (family, major, minor) version rather
@@ -197,9 +214,103 @@ def _resolve_claude_pricing(model: str) -> tuple[float, float, float, str] | Non
     return _CLAUDE_FAMILY_DEFAULT[family]
 
 
-def cache_write_multiplier(model: str) -> float:
+GEMINI4_CACHE_WRITE_EFFECTIVE_DATE = date(2027, 1, 12)
+GEMINI4_CACHE_WRITE_MULTIPLIER = 1.25
+
+
+def _parse_as_of_date(as_of_date: date | str | float | None) -> date:
+    """UTC calendar date for a billing timestamp (date, datetime, ISO string, or epoch s/ms).
+
+    Offset-bearing timestamps are converted to UTC first, so "2027-01-11T20:00:00-08:00" (04:00Z on
+    2027-01-12) lands on the UTC billing day rather than the local wall-clock day.
+    """
+    if isinstance(as_of_date, datetime):
+        if as_of_date.tzinfo is not None:
+            return as_of_date.astimezone(timezone.utc).date()
+        return as_of_date.date()
+    if isinstance(as_of_date, date):
+        return as_of_date
+    if isinstance(as_of_date, (int, float)) and not isinstance(as_of_date, bool):
+        num = float(as_of_date)
+        if num == num and 0 < num < 1e15:
+            if num > 1e11:
+                num /= 1000.0
+            try:
+                return datetime.fromtimestamp(num, tz=timezone.utc).date()
+            except (OverflowError, OSError, ValueError):
+                pass
+        return datetime.now(timezone.utc).date()
+    if isinstance(as_of_date, str) and as_of_date.strip():
+        text = as_of_date.strip()
+        try:
+            dt = datetime.fromisoformat(_normalize_iso_datetime(text))
+            if dt.tzinfo is not None:
+                return dt.astimezone(timezone.utc).date()
+            return dt.date()
+        except ValueError:
+            pass
+        try:
+            return date.fromisoformat(text[:10])
+        except ValueError:
+            pass
+        try:
+            return _parse_as_of_date(float(text))
+        except ValueError:
+            pass
+    return datetime.now(timezone.utc).date()
+
+
+_ISO_TAIL_RE = re.compile(
+    r"^(?P<head>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?)"
+    r"(?:[.,](?P<frac>\d+))?"
+    r"(?P<tz>[Zz]|[+-]\d{2}(?::?\d{2})?)?$"
+)
+
+
+def _normalize_iso_datetime(text: str) -> str:
+    """Rewrite an ISO-8601 timestamp into the subset Python 3.10's fromisoformat accepts.
+
+    3.10 only takes 3- or 6-digit fractions and '+HH:MM' offsets; 3.11+ also takes any fraction length,
+    'Z', '+HHMM' and '+HH'. Without this, 3.10 fell back to text[:10] (the local date), so the UTC billing
+    day could differ by one between interpreters. Fractions are padded/truncated to 6 digits and offsets
+    become +HH:MM. Text that does not look like a full timestamp is returned unchanged.
+    """
+    m = _ISO_TAIL_RE.match(text)
+    if not m:
+        return text
+    out = m.group("head")
+    frac = m.group("frac")
+    if frac:
+        out += "." + frac[:6].ljust(6, "0")
+    tz = m.group("tz")
+    if tz:
+        if tz in ("Z", "z"):
+            out += "+00:00"
+        else:
+            digits = tz[1:].replace(":", "")
+            out += f"{tz[0]}{digits[:2]}:{digits[2:4] or '00'}"
+    return out
+
+
+def is_gemini_4_model(model: str) -> bool:
+    """Return True for hosted Gemini 4 models (Carbon, Neon, Hydrogen, Argon, or gemini-4*)."""
+    m = (model or "").strip().lower()
+    if not m or is_local_model(m):
+        return False
+    return any(k in m for k in ("gemini-4", "gemini_4", "carbon", "neon", "hydrogen", "argon"))
+
+
+def cache_write_multiplier(
+    model: str,
+    *,
+    as_of_date: date | str | None = None,
+) -> float:
     """Price multiplier (vs. uncached input) for cache-creation tokens; 1.0 where writes are not billed extra."""
-    return CLAUDE_CACHE_WRITE_MULTIPLIER if parse_claude_version(model)[0] else 1.0
+    if parse_claude_version(model)[0]:
+        return CLAUDE_CACHE_WRITE_MULTIPLIER
+    if is_gemini_4_model(model) and _parse_as_of_date(as_of_date) >= GEMINI4_CACHE_WRITE_EFFECTIVE_DATE:
+        return GEMINI4_CACHE_WRITE_MULTIPLIER
+    return 1.0
 
 
 _EFFORT_LEVELS = ("xhigh", "minimal", "medium", "high", "low")
@@ -240,6 +351,48 @@ _CUSTOM_PRICING_CACHE: dict[tuple[str, str], tuple[float, list[tuple[tuple[str, 
 _CUSTOM_PRICING_TTL_S = 30.0
 
 
+def _custom_rate(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        rate = float(value)
+    except (TypeError, ValueError):
+        return None
+    if rate != rate or rate < 0 or rate == float("inf"):
+        return None
+    return rate
+
+
+def _parse_custom_rate_entry(
+    key: str, value: Any
+) -> tuple[tuple[str, ...], tuple[float, float, float, str]] | None:
+    """One agy_scope_pricing.json entry -> ((needle,), (input, cached_read, output, label)) or None.
+
+    Accepts the documented list form [input, cached, output, "Label"] and an object form
+    {"input": .., "cached_read"|"cached": .., "output": .., "label": ..}. Negative, NaN or infinite rates are
+    rejected (one bad entry must not produce negative session costs); empty keys would match every model.
+    """
+    needle = key.strip().lower()
+    if not needle:
+        return None
+    label: str | None = None
+    if isinstance(value, (list, tuple)) and len(value) >= 3:
+        raw_rates = (value[0], value[1], value[2])
+        if len(value) >= 4 and value[3] is not None:
+            label = str(value[3])
+    elif isinstance(value, dict):
+        cached_raw = value.get("cached_read", value.get("cached", value.get("cache_read")))
+        raw_rates = (value.get("input"), cached_raw, value.get("output"))
+        if value.get("label") is not None:
+            label = str(value.get("label"))
+    else:
+        return None
+    rates = [_custom_rate(r) for r in raw_rates]
+    if any(r is None for r in rates):
+        return None
+    return (needle,), (rates[0], rates[1], rates[2], label or f"Custom ({key})")  # type: ignore[return-value]
+
+
 def _load_custom_pricing(
     homes_fn: Callable[[], list[Path]],
 ) -> list[tuple[tuple[str, ...], tuple[float, float, float, str]]]:
@@ -259,14 +412,13 @@ def _load_custom_pricing(
             if isinstance(raw, dict):
                 out: list[tuple[tuple[str, ...], tuple[float, float, float, str]]] = []
                 for k, v in raw.items():
-                    if isinstance(v, (list, tuple)) and len(v) >= 3:
-                        try:
-                            rates = (float(v[0]), float(v[1]), float(v[2]))
-                        except (TypeError, ValueError):
-                            continue
-                        label = str(v[3]) if len(v) >= 4 else f"Custom ({k})"
-                        out.append(((str(k).lower(),), (*rates, label)))
+                    entry = _parse_custom_rate_entry(str(k), v)
+                    if entry is not None:
+                        out.append(entry)
                 if out:
+                    # Longest key first: {"gemini-4": ..., "gemini-4-neon": ...} must price gemini-4-neon-high
+                    # with the more specific entry, whatever order the user wrote the keys in.
+                    out.sort(key=lambda item: -len(item[0][0]))
                     result = out
                     break
         except Exception:
@@ -338,18 +490,44 @@ def estimate_turn_cost(
     output_tokens: int,
     homes_fn: Callable[[], list[Path]],
     cache_write_tokens: int = 0,
+    *,
+    as_of_date: date | str | None = None,
 ) -> tuple[float, float, str]:
     """Return (cost_usd, cache_savings_usd, pricing_tier) for a single turn.
 
     cache_write_tokens (cache-creation tokens, when the transcript reports them separately) are billed at
-    cache_write_multiplier(model) x the input rate.
+    cache_write_multiplier(model, as_of_date=as_of_date) x the input rate.
     """
     in_rate, cache_rate, out_rate, tier = _resolve_pricing(model, homes_fn)
+    mult = cache_write_multiplier(model, as_of_date=as_of_date)
     cost = (
         (max(0, input_tokens) * in_rate)
         + (max(0, cache_read_tokens) * cache_rate)
-        + (max(0, cache_write_tokens) * in_rate * cache_write_multiplier(model))
+        + (max(0, cache_write_tokens) * in_rate * mult)
         + (max(0, output_tokens) * out_rate)
     ) / 1_000_000.0
     savings = (max(0, cache_read_tokens) * max(0.0, in_rate - cache_rate)) / 1_000_000.0
     return round(cost, 6), round(savings, 6), tier
+
+
+def estimate_turn_cache_roi(
+    model: str,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    homes_fn: Callable[[], list[Path]],
+    *,
+    as_of_date: date | str | None = None,
+) -> dict[str, float]:
+    """Return gross read savings, cache-write surcharge, net cache ROI, and projected 2027 surcharge."""
+    in_rate, cache_rate, _, _ = _resolve_pricing(model, homes_fn)
+    mult = cache_write_multiplier(model, as_of_date=as_of_date)
+    gross_read = (max(0, cache_read_tokens) * max(0.0, in_rate - cache_rate)) / 1_000_000.0
+    write_surcharge = (max(0, cache_write_tokens) * in_rate * max(0.0, mult - 1.0)) / 1_000_000.0
+    projected_mult = GEMINI4_CACHE_WRITE_MULTIPLIER if is_gemini_4_model(model) else mult
+    projected_surcharge = (max(0, cache_write_tokens) * in_rate * max(0.0, projected_mult - 1.0)) / 1_000_000.0
+    return {
+        "gross_read_savings_usd": round(gross_read, 6),
+        "cache_write_surcharge_usd": round(write_surcharge, 6),
+        "net_cache_savings_usd": round(gross_read - write_surcharge, 6),
+        "projected_2027_write_surcharge_usd": round(projected_surcharge, 6),
+    }

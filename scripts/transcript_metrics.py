@@ -10,19 +10,16 @@ directly (avoiding SQLite WAL lock contention on conversations/*.db) to compute:
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
 import re
 import stat
-import tempfile
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, NamedTuple
+from typing import Any, Callable, Iterator, NamedTuple
 
 import home_paths as hp  # noqa: E402
 import pricing_and_cost as pc  # noqa: E402
@@ -161,6 +158,44 @@ def thresholds_for_ceiling(compaction_ceiling: int) -> Thresholds:
         bloat_tokens=bloat,
     )
 
+def _record(cls: type) -> type:
+    """Minimal @dataclass stand-in for the internal result records below (keyword/positional __init__ with
+    defaults, __eq__, __repr__). Importing dataclasses pulls in inspect/ast (~10ms), paid by every hook run."""
+    names = list(getattr(cls, "__annotations__", {}))
+    defaults = {n: cls.__dict__[n] for n in names if n in cls.__dict__}
+
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+        if len(args) > len(names):
+            raise TypeError(f"{cls.__name__}() takes {len(names)} positional arguments but {len(args)} were given")
+        for n, v in zip(names, args):
+            if n in kwargs:
+                raise TypeError(f"{cls.__name__}() got multiple values for argument '{n}'")
+            kwargs[n] = v
+        for n in names:
+            if n in kwargs:
+                object.__setattr__(self, n, kwargs.pop(n))
+            elif n in defaults:
+                object.__setattr__(self, n, defaults[n])
+            else:
+                raise TypeError(f"{cls.__name__}() missing required argument: '{n}'")
+        if kwargs:
+            raise TypeError(f"{cls.__name__}() got an unexpected keyword argument '{next(iter(kwargs))}'")
+
+    def __eq__(self: Any, other: Any) -> Any:
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return all(getattr(self, n) == getattr(other, n) for n in names)
+
+    def __repr__(self: Any) -> str:
+        return f"{cls.__qualname__}(" + ", ".join(f"{n}={getattr(self, n)!r}" for n in names) + ")"
+
+    cls.__init__ = __init__  # type: ignore[misc]
+    cls.__eq__ = __eq__  # type: ignore[method-assign]
+    cls.__repr__ = __repr__  # type: ignore[method-assign]
+    cls.__hash__ = None  # type: ignore[assignment]  # like an unfrozen dataclass with eq=True
+    return cls
+
+
 _MODEL_PRICING = pc._MODEL_PRICING
 _DEFAULT_PRICING = pc._DEFAULT_PRICING
 
@@ -168,6 +203,19 @@ _DEFAULT_PRICING = pc._DEFAULT_PRICING
 def candidate_antigravity_homes() -> list[Path]:
     """Return existing/candidate Antigravity data directories across OSes and WSL2."""
     return hp.candidate_antigravity_homes()
+
+
+def _mkstemp_json(directory: Path, prefix: str) -> tuple[int, str]:
+    """tempfile.mkstemp(prefix=prefix, suffix=".json", dir=directory) without importing tempfile
+    (which drags in shutil/random; ~5ms on every hook). Same O_EXCL / 0600 / retry-on-collision semantics."""
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        name = os.path.join(str(directory), f"{prefix}{os.urandom(6).hex()}.json")
+        try:
+            return os.open(name, flags, 0o600), name
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"No usable temporary file name found in {directory}")
 
 
 def _atomic_write_json(
@@ -179,10 +227,10 @@ def _atomic_write_json(
 ) -> bool:
     """Atomically persist JSON to target via tempfile.mkstemp + os.replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".json", dir=str(target.parent))
+    fd, tmp_name = _mkstemp_json(target.parent, prefix)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=True, indent=indent)
+            fh.write(json.dumps(payload, ensure_ascii=True, indent=indent))  # one write; json.dump issues thousands
             fh.flush()
         os.replace(tmp_name, target)
         return True
@@ -229,6 +277,24 @@ def _load_custom_pricing() -> list[tuple[tuple[str, ...], tuple[float, float, fl
 def _compaction_ceiling_for_model(model: str) -> tuple[int, int]:
     """Return (effective_compaction_ceiling, native_context_limit) for a model family."""
     return pc._compaction_ceiling_for_model(model)
+
+
+_LARGE_CONTEXT_WINDOW = 1_048_576
+
+
+def _reconcile_context_window(ceiling: int, native_limit: int, observed_peak: int) -> tuple[int, int, bool]:
+    """Widen a model-table window that the transcript itself proves too small.
+
+    A prompt cannot exceed the model's real context window, so an observed prompt above the table's
+    ``native_limit`` (real data: claude-sonnet-5-5 at 744K prompt tokens vs a 200K table entry) means the
+    table is stale. Returns (ceiling, native_limit, inferred) with both raised to the 1M tier (or the
+    observed size when larger). An explicit AGY_COMPACTION_CEILING still wins for the ceiling.
+    """
+    if observed_peak <= native_limit:
+        return ceiling, native_limit, False
+    new_native = max(_LARGE_CONTEXT_WINDOW, observed_peak)
+    new_ceiling = ceiling if os.environ.get("AGY_COMPACTION_CEILING") else max(ceiling, new_native)
+    return new_ceiling, new_native, True
 
 
 def _resolve_pricing(model: str) -> tuple[float, float, float, str]:
@@ -302,6 +368,22 @@ def _node_cache_write_tokens(node: dict[str, Any]) -> int:
     return 0
 
 
+_USAGE_KEYS = ("input_tokens", "cache_read_tokens", "output_tokens", "inputTokens", "cacheReadTokens", "outputTokens")
+_UNBILLED_PLANNER_STATUSES = frozenset({"ERROR", "FAILED", "CANCELED", "CANCELLED"})
+
+
+def _is_unbilled_planner_node(node: dict[str, Any]) -> bool:
+    """True for a PLANNER_RESPONSE that never produced a model call (e.g. blocked by a safety filter).
+
+    Such attempts carry ``status: ERROR`` (plus an ``error`` string) and no usage fields at all. Counting
+    them as turns zeroes the live context, inflates turn counts, and fakes a "context spike" on the next
+    real turn, so token/cost accounting skips them. Nodes that report any usage are always billed turns.
+    """
+    if any(key in node for key in _USAGE_KEYS):
+        return False
+    return bool(node.get("error")) or str(node.get("status") or "").upper() in _UNBILLED_PLANNER_STATUSES
+
+
 class _TurnCost(NamedTuple):
     cost_usd: float
     savings_usd: float
@@ -309,6 +391,8 @@ class _TurnCost(NamedTuple):
     actual_in_cost_usd: float
     uncached_in_cost_usd: float
     cold_penalty_usd: float
+    write_surcharge_usd: float = 0.0
+    projected_2027_write_surcharge_usd: float = 0.0
 
 
 def _turn_cost(
@@ -319,6 +403,7 @@ def _turn_cost(
     cache_write_tokens: int = 0,
     *,
     cold_penalty_eligible: bool = True,
+    as_of_date: str | None = None,
 ) -> _TurnCost:
     """Per-turn cost, cache savings, input-side cost (actual vs. all-uncached), and cold-cache penalty.
 
@@ -326,12 +411,27 @@ def _turn_cost(
     not charged when the turn could never have been cached (first turn of a session, first turn after a
     compaction: pass cold_penalty_eligible=False).
     """
-    cost, savings, tier = estimate_turn_cost(model, input_tokens, cache_read_tokens, output_tokens, cache_write_tokens)
+    cost, savings, tier = pc.estimate_turn_cost(
+        model,
+        input_tokens,
+        cache_read_tokens,
+        output_tokens,
+        candidate_antigravity_homes,
+        cache_write_tokens,
+        as_of_date=as_of_date,
+    )
+    roi = pc.estimate_turn_cache_roi(
+        model,
+        cache_read_tokens,
+        cache_write_tokens,
+        candidate_antigravity_homes,
+        as_of_date=as_of_date,
+    )
     in_rate, cache_rate, _, _ = _resolve_pricing(model)
     actual_in = (
         input_tokens * in_rate
         + cache_read_tokens * cache_rate
-        + cache_write_tokens * in_rate * pc.cache_write_multiplier(model)
+        + cache_write_tokens * in_rate * pc.cache_write_multiplier(model, as_of_date=as_of_date)
     ) / 1_000_000.0
     uncached_in = ((input_tokens + cache_read_tokens + cache_write_tokens) * in_rate) / 1_000_000.0
     penalty = (
@@ -339,7 +439,16 @@ def _turn_cost(
         if (cold_penalty_eligible and cache_read_tokens == 0 and input_tokens >= _cache_min_floor(model))
         else 0.0
     )
-    return _TurnCost(cost, savings, tier, actual_in, uncached_in, penalty)
+    return _TurnCost(
+        cost,
+        savings,
+        tier,
+        actual_in,
+        uncached_in,
+        penalty,
+        roi["cache_write_surcharge_usd"],
+        roi["projected_2027_write_surcharge_usd"],
+    )
 
 
 def _effective_cache_hit_pct(actual_in_cost: float, uncached_in_cost: float, fallback_pct: float) -> float:
@@ -616,7 +725,8 @@ def last_user_step_ts(transcript_path: str | Path) -> float:
                 start = max(0, st.st_size - window)
                 fh.seek(start)
                 chunk = fh.read(st.st_size - start).decode("utf-8", errors="replace")
-                lines = chunk.splitlines()
+                # split on "\n" only: str.splitlines() also breaks on U+0085/U+2028 inside JSON strings.
+                lines = chunk.split("\n")
                 if start > 0 and lines:
                     lines = lines[1:]  # drop partial first line
                 for raw_line in reversed(lines):
@@ -919,11 +1029,13 @@ def iter_jsonl_backward(
     max_bytes: int = MAX_CHUNK_BYTES,
     max_carry_bytes: int = MAX_CARRY_BYTES,
     stats: dict[str, int] | None = None,
+    line_filter: Callable[[bytes], bool] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield JSONL dicts from EOF backward in bounded chunks.
 
     Lines that are not valid JSON are skipped; if ``stats`` is given they are counted under
     ``stats["malformed"]`` so callers can tell a drifted transcript format from a clean one.
+    ``line_filter`` (raw bytes -> bool) skips lines before JSON decoding, for cheap targeted scans.
     """
     if path.is_symlink() or not path.is_file():
         return
@@ -953,6 +1065,8 @@ def iter_jsonl_backward(
                 stripped = raw_line.strip()
                 if not stripped:
                     continue
+                if line_filter is not None and not line_filter(stripped):
+                    continue
                 try:
                     parsed = json.loads(stripped.decode("utf-8", errors="replace"))
                 except (ValueError, RecursionError):
@@ -969,6 +1083,25 @@ def iter_jsonl_backward(
 def _node_created_at(node: dict[str, Any]) -> Any:
     """Return created_at or createdAt timestamp string from a transcript node."""
     return node.get("created_at") or node.get("createdAt") or ""
+
+
+_ISO_FRACTION_RE = re.compile(r"\.(\d+)(?=[+-]\d|$)")
+
+
+def _normalize_iso_fraction(text: str) -> str:
+    """Pad/truncate an ISO fractional-seconds field to 6 digits (Python 3.10 fromisoformat accepts only 3 or 6)."""
+    return _ISO_FRACTION_RE.sub(lambda m: "." + (m.group(1) + "000000")[:6], text, count=1)
+
+
+# Python 3.10's fromisoformat rejects a UTC offset without a colon ('+0530'); 3.11+ accepts it.
+_ISO_TZ_NO_COLON_RE = re.compile(r"(?<=\d)([+-]\d\d)(\d\d)$")
+
+
+def _normalize_iso_offset(text: str) -> str:
+    """Rewrite a trailing '+HHMM'/'-HHMM' offset on a timestamp with a time part to '+HH:MM'."""
+    if ":" not in text:
+        return text
+    return _ISO_TZ_NO_COLON_RE.sub(r"\1:\2", text, count=1)
 
 
 _EPOCH_MS_CUTOFF = 1e11  # numbers above this are epoch milliseconds (1e11 s is year 5138)
@@ -991,8 +1124,12 @@ def parse_timestamp(value: Any) -> float | None:
         try:
             num = float(text)
         except ValueError:
+            iso = text[:-1] + "+00:00" if text[-1:] in ("Z", "z") else text
+            # Python 3.10's fromisoformat only accepts 3- or 6-digit fractions; normalize to 6
+            # (nanosecond stamps like .355633031Z appear in Antigravity message files).
+            iso = _normalize_iso_offset(_normalize_iso_fraction(iso))
             try:
-                dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+                dt = datetime.fromisoformat(iso)
             except ValueError:
                 return None
             if dt.tzinfo is None:
@@ -1151,6 +1288,19 @@ def _compute_why_changed(
         }
     if latest.get("model_switched") and latest_model_switch:
         to_model = latest_model_switch.get("to") or latest.get("model") or "new model"
+        if latest_model_switch.get("plan_execute_split_wipe"):
+            rebilled = _safe_int(
+                latest_model_switch.get("rebilled_tokens"),
+                int(latest.get("input_tokens") or 0),
+            )
+            return {
+                "kind": "plan_execute_split_wipe",
+                "title": f"Why it changed: Plan/Execute split-model KV-cache wipe ({to_model})",
+                "detail": (
+                    f"Switched from {latest_model_switch.get('from', 'previous')} after plan-mode transition, "
+                    f"re-billing {rebilled:,} uncached tokens. Use the same model for Executor to preserve KV cache."
+                ),
+            }
         warmth = "cold cache reset" if latest_model_switch.get("cache_reset") else "warm cache preserved"
         return {
             "kind": "model_switch",
@@ -1204,6 +1354,26 @@ def _compute_why_changed(
     return None
 
 
+def _tool_arg_str(value: Any) -> str:
+    """A tool-call argument as plain text.
+
+    Antigravity transcripts store every string argument JSON-encoded (``"Path": "\\"/a/b.py\\""``), so a
+    raw ``str()`` keeps the quote characters. Decode a JSON string literal when present, else strip.
+    """
+    if value is None:
+        return ""
+    text = value if isinstance(value, str) else str(value)
+    text = text.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            decoded = json.loads(text)
+        except ValueError:
+            decoded = text[1:-1]
+        if isinstance(decoded, str):
+            text = decoded.strip()
+    return text
+
+
 def _tool_signature(node: dict[str, Any]) -> str | None:
     calls = node.get("tool_calls") or node.get("toolCalls")
     if not isinstance(calls, list) or not calls:
@@ -1218,12 +1388,20 @@ def _tool_signature(node: dict[str, Any]) -> str | None:
             serialized = json.dumps(args, sort_keys=True, ensure_ascii=True)
         except (TypeError, ValueError):
             serialized = str(args)
+        import hashlib  # noqa: PLC0415 - lazy (hook startup cost)
+
         args_key = hashlib.sha256(serialized.encode("utf-8", errors="ignore")).hexdigest()[:16]
         parts.append(f"{name}:{args_key}")
     return "|".join(parts) if parts else None
 
 
 _CMD_EXIT_CODE_RE = re.compile(r"Command exited with code (\d+)", re.IGNORECASE)
+_RATE_LIMIT_429_RE = re.compile(r"(?:HTTP\s*429|RESOURCE_EXHAUSTED|Resource has been exhausted)", re.IGNORECASE)
+
+
+def is_rate_limit_error(text: str) -> bool:
+    """Return True when tool/error text indicates an HTTP 429 / RESOURCE_EXHAUSTED quota or rate limit."""
+    return bool(text and _RATE_LIMIT_429_RE.search(text))
 
 
 def _is_tool_failure_node(node: dict[str, Any], ntext: str) -> bool:
@@ -1323,17 +1501,30 @@ def _extract_ui_model(node: dict[str, Any]) -> str:
     return ""
 
 
-def _node_text_and_images(node: dict[str, Any]) -> tuple[str, int]:
-    """Extract concatenated text and count image attachment parts in a transcript node."""
+_PLAN_MODE_TOOL_NAMES = frozenset({"enter_plan_mode", "exit_plan_mode"})
+COLD_RESUME_IDLE_S = 300.0
+COLD_RESUME_MIN_TOKENS = 200_000
+INLINE_MEDIA_BLOAT_BYTES = 4 * 1024 * 1024  # 4 MiB
+_DATA_URI_B64_RE = re.compile(r"data:[a-zA-Z0-9.+/-]+;base64,([A-Za-z0-9+/=]+)")
+
+
+def _node_text_and_media(node: dict[str, Any]) -> tuple[str, int, int, int]:
+    """Extract concatenated text, image attachment count, inline media block count, and inline media bytes."""
     texts: list[str] = []
     images = 0
+    inline_media_count = 0
+    inline_media_bytes = 0
 
     def _walk(val: Any, *, inside_image: bool = False) -> None:
-        nonlocal images
+        nonlocal images, inline_media_count, inline_media_bytes
         if isinstance(val, str):
             texts.append(val)
             if not inside_image:
                 images += len(_IMAGE_MARKER_RE.findall(val))
+            if ";base64," in val and "data:" in val:
+                for m in _DATA_URI_B64_RE.finditer(val):
+                    inline_media_count += 1
+                    inline_media_bytes += len(m.group(1))
         elif isinstance(val, list):
             for item in val:
                 _walk(item, inside_image=inside_image)
@@ -1343,14 +1534,50 @@ def _node_text_and_images(node: dict[str, Any]) -> tuple[str, int]:
             is_img = ptype in ("image", "image_url") or "inline_data" in val or "inlineData" in val or mime.startswith("image/")
             if is_img:
                 images += 1
-            for key in ("text", "content", "systemMessage", "message"):
+            inline_obj = val.get("inline_data") if "inline_data" in val else val.get("inlineData")
+            if isinstance(inline_obj, dict):
+                data_str = inline_obj.get("data") or inline_obj.get("bytes") or inline_obj.get("base64")
+                if isinstance(data_str, str) and data_str:
+                    inline_media_count += 1
+                    inline_media_bytes += len(data_str)
+            elif isinstance(inline_obj, str) and inline_obj:
+                inline_media_count += 1
+                inline_media_bytes += len(inline_obj)
+            else:
+                src = val.get("source")
+                img_url = val.get("image_url") if "image_url" in val else val.get("imageUrl")
+                url_str = img_url.get("url") if isinstance(img_url, dict) else (img_url if isinstance(img_url, str) else "")
+                if isinstance(src, dict) and isinstance(src.get("data"), str) and src.get("data"):
+                    inline_media_count += 1
+                    inline_media_bytes += len(src["data"])
+                elif isinstance(url_str, str) and ";base64," in url_str:
+                    b64_part = url_str.split(";base64,", 1)[1]
+                    if b64_part:
+                        inline_media_count += 1
+                        inline_media_bytes += len(b64_part)
+                elif ptype in ("image", "image_url", "media", "audio", "video", "document") or mime.startswith(
+                    ("image/", "audio/", "video/", "application/pdf")
+                ):
+                    data_str = val.get("data") or val.get("base64") or val.get("bytes")
+                    if isinstance(data_str, str) and data_str:
+                        inline_media_count += 1
+                        inline_media_bytes += len(data_str)
+            for key in ("text", "content", "systemMessage", "message", "parts"):
                 if key in val and val[key] is not None:
                     _walk(val[key], inside_image=inside_image or is_img)
 
-    for top_key in ("content", "text", "systemMessage", "parts", "message"):
+    if "inline_data" in node or "inlineData" in node:
+        _walk({"inline_data": node.get("inline_data") if "inline_data" in node else node.get("inlineData")})
+    for top_key in ("content", "text", "systemMessage", "parts", "message", "attachments", "media"):
         if top_key in node and node[top_key] is not None:
             _walk(node[top_key])
-    return "\n".join(texts), images
+    return "\n".join(texts), images, inline_media_count, inline_media_bytes
+
+
+def _node_text_and_images(node: dict[str, Any]) -> tuple[str, int]:
+    """Extract concatenated text and count image attachment parts in a transcript node."""
+    text, images, _, _ = _node_text_and_media(node)
+    return text, images
 
 
 _TAIL_FINGERPRINT_BYTES = 4096
@@ -1364,6 +1591,8 @@ def _tail_fingerprint(path: Path, offset: int) -> str:
         with path.open("rb") as fh:
             start = max(0, offset - _TAIL_FINGERPRINT_BYTES)
             fh.seek(start)
+            import hashlib  # noqa: PLC0415 - lazy (hook startup cost)
+
             return hashlib.sha256(fh.read(offset - start)).hexdigest()[:32]
     except OSError:
         return ""
@@ -1421,7 +1650,7 @@ def _scan_transcript_totals_range(
             ):
                 f_comp += 1
                 cold_skip = True
-            elif ntype == "PLANNER_RESPONSE":
+            elif ntype == "PLANNER_RESPONSE" and not _is_unbilled_planner_node(node):
                 p_inp = _safe_int(node.get("input_tokens"))
                 p_cached = _safe_int(node.get("cache_read_tokens"))
                 tcost = _turn_cost(
@@ -1473,11 +1702,12 @@ def get_latest_context_summary(
     scanned = 0
     for node in iter_jsonl_backward(path):
         scanned += 1
-        if node.get("type") == "PLANNER_RESPONSE":
+        if node.get("type") == "PLANNER_RESPONSE" and not _is_unbilled_planner_node(node):
             inp = _safe_int(node.get("input_tokens"))
             cached = _safe_int(node.get("cache_read_tokens"))
             model_name = str(node.get("model") or "")
             ceiling, native_limit = _compaction_ceiling_for_model(model_name)
+            ceiling, native_limit, _ = _reconcile_context_window(ceiling, native_limit, inp + cached)
             return {
                 "found": True,
                 "has_planner_data": True,
@@ -1491,7 +1721,7 @@ def get_latest_context_summary(
     return {"found": True, "has_planner_data": False, "total_context_tokens": 0, "compaction_ceiling": DEFAULT_COMPACTION_CEILING}
 
 
-@dataclass
+@_record
 class _TurnWalk:
     """Result of the chronological per-turn pass in analyze_transcript."""
 
@@ -1526,6 +1756,11 @@ class _TurnWalk:
     ttft_samples: Any
     recent_turn_signals: Any = None
     active_forward_progress: bool = False
+    session_write_surcharge: float = 0.0
+    session_projected_2027_write_surcharge: float = 0.0
+    cache_discard_count: int = 0
+    rebilled_uncached_tokens: int = 0
+    latest_cache_discard: Any = None
 
 
 def _walk_planner_turns(
@@ -1544,6 +1779,8 @@ def _walk_planner_turns(
     session_cost = 0.0
     session_savings = 0.0
     session_cold_penalty = 0.0
+    session_write_surcharge = 0.0
+    session_projected_2027_write_surcharge = 0.0
     total_session_inp = 0
     total_session_cached = 0
     total_actual_in_cost = 0.0
@@ -1558,6 +1795,8 @@ def _walk_planner_turns(
     prev_ts: float | None = None
     prev_sig: str | None = None
     prev_model: str | None = None
+    prev_mode: str | None = None
+    prev_plan_mode_tool: str | None = None
     prev_cached: int | None = None
     prev_ctx: int | None = None
     consec_sig = 0
@@ -1567,6 +1806,9 @@ def _walk_planner_turns(
     prefix_invalidation_detail: tuple[int, int] | None = None
     server_cache_reset_suspected = False
     cache_miss_attribution: dict[str, Any] | None = None
+    cache_discard_count = 0
+    rebilled_uncached_tokens = 0
+    latest_cache_discard: dict[str, Any] | None = None
     durable_ssd_hits = 0
     latest_durable_ssd_hit: dict[str, Any] | None = None
     roi_tool_turns = 0
@@ -1590,6 +1832,7 @@ def _walk_planner_turns(
         p_model = str(pn.get("model") or model_name or "")
         p_floor = _cache_min_floor(p_model)
         is_first_post_compaction = pn is first_post_compaction_node
+        p_created_at = str(pn.get("created_at") or pn.get("createdAt") or "")
         tcost = _turn_cost(
             p_model,
             p_inp,
@@ -1597,7 +1840,10 @@ def _walk_planner_turns(
             p_out,
             _node_cache_write_tokens(pn),
             cold_penalty_eligible=not (is_first_post_compaction or (idx == 1 and window_starts_session)),
+            as_of_date=p_created_at or None,
         )
+        session_write_surcharge += tcost.write_surcharge_usd
+        session_projected_2027_write_surcharge += tcost.projected_2027_write_surcharge_usd
         t_cost, t_save, t_tier, t_penalty = tcost.cost_usd, tcost.savings_usd, tcost.tier, tcost.cold_penalty_usd
         total_actual_in_cost += tcost.actual_in_cost_usd
         total_uncached_in_cost += tcost.uncached_in_cost_usd
@@ -1648,7 +1894,25 @@ def _walk_planner_turns(
             ttft_samples.append(t_ttft)
         latest_ttft_s = t_ttft
 
+        p_mode = str(pn.get("mode") or pn.get("step_type") or pn.get("phase") or "").strip().lower()
+        plan_execute_handoff = bool(
+            prev_mode
+            and p_mode
+            and p_mode != prev_mode
+            and ("plan" in prev_mode or "plan" in p_mode)
+        )
+        cur_plan_mode_tool: str | None = None
+        for tc in pn.get("toolCalls") or pn.get("tool_calls") or []:
+            if isinstance(tc, dict):
+                tc_name = str(tc.get("name") or tc.get("toolName") or "").strip()
+                if tc_name in _PLAN_MODE_TOOL_NAMES:
+                    cur_plan_mode_tool = tc_name
+                    break
+
         model_switched = bool(prev_model and p_model and p_model != prev_model and p_ctx >= p_floor)
+        plan_execute_split_wipe = bool(
+            model_switched and p_cached == 0 and (prev_plan_mode_tool or plan_execute_handoff)
+        )
         if model_switched:
             model_switches += 1
             latest_model_switch = {
@@ -1659,6 +1923,11 @@ def _walk_planner_turns(
                 "context_tokens": p_ctx,
                 "cache_reset": p_cached == 0,
             }
+            if plan_execute_split_wipe:
+                latest_model_switch["plan_execute_split_wipe"] = True
+                latest_model_switch["rebilled_tokens"] = max(0, p_inp)
+                if prev_plan_mode_tool:
+                    latest_model_switch["plan_mode_tool"] = prev_plan_mode_tool
         if p_model:
             prev_model = p_model
 
@@ -1677,6 +1946,10 @@ def _walk_planner_turns(
                 "cache_read_tokens": p_cached,
                 "model": p_model,
             }
+
+        if p_mode:
+            prev_mode = p_mode
+        prev_plan_mode_tool = cur_plan_mode_tool
 
         if (
             not is_first_post_compaction
@@ -1701,9 +1974,24 @@ def _walk_planner_turns(
                 and not dynamic_prefix_suspected
             )
             server_cache_reset_suspected = is_server_reset
+            discard_cause = (
+                "plan_execute_handoff"
+                if plan_execute_handoff
+                else ("server_cache_reset" if is_server_reset else "prefix_mutation")
+            )
+            cache_discard_count += 1
+            rebilled_uncached_tokens += max(0, p_inp)
+            latest_cache_discard = {
+                "turn": idx,
+                "prev_cached": prev_cached,
+                "cur_cached": p_cached,
+                "rebilled_tokens": max(0, p_inp),
+                "gap_s": t_gap,
+                "cause": discard_cause,
+            }
             cache_miss_attribution = {
-                "cause": "prefix_mutation",
-                "subcause": "server_cache_reset" if is_server_reset else "prefix_mutation",
+                "cause": "plan_execute_handoff" if plan_execute_handoff else "prefix_mutation",
+                "subcause": discard_cause,
                 "server_cache_reset_suspected": is_server_reset,
                 "prev_cached": prev_cached,
                 "cur_cached": p_cached,
@@ -1712,7 +2000,7 @@ def _walk_planner_turns(
             }
         elif p_cached == 0 and p_ctx >= p_floor:
             if model_switched:
-                cause = "model_switch"
+                cause = "plan_execute_split_model" if plan_execute_split_wipe else "model_switch"
             elif is_first_post_compaction:
                 cause = "compaction"
             elif t_gap is not None and t_gap >= gap_threshold:
@@ -1845,10 +2133,15 @@ def _walk_planner_turns(
         ttft_samples=ttft_samples,
         recent_turn_signals=recent_turn_signals,
         active_forward_progress=active_forward_progress,
+        session_write_surcharge=session_write_surcharge,
+        session_projected_2027_write_surcharge=session_projected_2027_write_surcharge,
+        cache_discard_count=cache_discard_count,
+        rebilled_uncached_tokens=rebilled_uncached_tokens,
+        latest_cache_discard=latest_cache_discard,
     )
 
 
-@dataclass
+@_record
 class _AgenticPatterns:
     """Result of _classify_agentic_patterns."""
 
@@ -1857,6 +2150,15 @@ class _AgenticPatterns:
     model_tiering_advisory: Any
     orchestration_pattern: Any
     swarm_pingpong: Any
+
+
+_PINGPONG_MAX_SINGLE_STEP_SHARE = 0.6
+
+
+def _is_pingpong_miss_turn(turn: dict[str, Any]) -> bool:
+    """A turn that mostly missed cache: more uncached than cached input, at a non-trivial size."""
+    inp = _safe_int(turn.get("input_tokens"))
+    return inp >= 1000 and inp > _safe_int(turn.get("cache_read_tokens"))
 
 
 def _classify_agentic_patterns(
@@ -1956,11 +2258,18 @@ def _classify_agentic_patterns(
 
         if len(active_tail) >= 4:
             climb_steps = 0
+            max_step = 0
             for idx in range(1, len(active_tail)):
-                if _safe_int(active_tail[idx].get("input_tokens")) > _safe_int(active_tail[idx - 1].get("input_tokens")):
+                step = _safe_int(active_tail[idx].get("input_tokens")) - _safe_int(active_tail[idx - 1].get("input_tokens"))
+                if step > 0:
                     climb_steps += 1
+                    max_step = max(max_step, step)
             net_climb = _safe_int(active_tail[-1].get("input_tokens")) - _safe_int(active_tail[0].get("input_tokens"))
-            if climb_steps >= 3 and net_climb >= 1000:
+            # A single cache miss (one prefix mutation re-billing the whole prompt) is one jump, not a
+            # ping-pong: require the climb to be spread over the cycles, or the misses to repeat.
+            repeated_misses = sum(1 for t in active_tail[1:] if _is_pingpong_miss_turn(t)) >= 2
+            spread_climb = max_step <= int(net_climb * _PINGPONG_MAX_SINGLE_STEP_SHARE)
+            if climb_steps >= 3 and net_climb >= 1000 and (spread_climb or repeated_misses):
                 swarm_pingpong = True
                 anomalies.append("swarm_pingpong")
                 alerts.append(
@@ -2071,7 +2380,66 @@ def _classify_agentic_patterns(
     )
 
 
-@dataclass
+_STEPS_BACK_MAX_NODES = 50_000
+_STEPS_BACK_MAX_BYTES = 256 * 1024 * 1024
+
+
+class _StepsScanBudgetExceeded(Exception):
+    """Raised by the step-count line filter to stop a backward scan past its byte budget."""
+
+
+def _runaway_loop_level(steps: int, limit: int) -> int:
+    """Escalation level of a runaway loop: -1 below ``limit``, else floor(log2(steps / DEFAULT_LOOP_STEPS)).
+
+    Level 0 is the base limit (25 steps), 1 is 2x (50), 2 is 4x (100), ... so the hook can re-alert only when
+    a long autonomous run reaches the next multiple instead of on every invocation.
+    """
+    base = max(1, int(DEFAULT_LOOP_STEPS))
+    steps = int(steps or 0)
+    if steps < max(base, int(limit or 0)):
+        return -1
+    return (steps // base).bit_length() - 1
+
+
+def _is_genuine_user_turn(node: dict[str, Any]) -> bool:
+    """A real user prompt: USER_INPUT/USER_EXPLICIT that is neither a system notice nor a subagent message.
+
+    Mirrors the user-turn classification in _scan_recent_nodes.
+    """
+    if node.get("type") not in ("USER_INPUT", "USER_EXPLICIT"):
+        return False
+    text = _node_text_and_media(node)[0]
+    stripped = text.lstrip()
+    low = text.lower()
+    if stripped.startswith("[Message]") or "sender=" in low:
+        return False
+    is_notice = (stripped.startswith("[Notice]") or "<system_message>" in low) and "[message]" not in low
+    return not is_notice
+
+
+def _count_steps_back_to_user(nodes: Iterator[dict[str, Any]], *, max_nodes: int = _STEPS_BACK_MAX_NODES) -> int | None:
+    """Billed planner steps in ``nodes`` (newest first) before the first genuine user prompt.
+
+    Returns None when no user prompt is found (a subagent transcript, or past the scan budget): the count then
+    has no anchor and the caller keeps its bounded-window count.
+    """
+    steps = 0
+    try:
+        for seen, node in enumerate(nodes):
+            if seen >= max_nodes:
+                return None
+            ntype = node.get("type")
+            if ntype == "PLANNER_RESPONSE":
+                if not _is_unbilled_planner_node(node):
+                    steps += 1
+            elif _is_genuine_user_turn(node):
+                return steps
+    except _StepsScanBudgetExceeded:
+        pass
+    return None
+
+
+@_record
 class _TailScan:
     """Result of _scan_recent_nodes."""
 
@@ -2101,6 +2469,24 @@ class _TailScan:
     ui_models_rev: Any
     malformed_lines: int = 0
     compaction_node: dict[str, Any] | None = None
+    search_web_calls: int = 0
+    search_web_errors: int = 0
+    search_web_429_count: int = 0
+    search_web_429_streak: int = 0
+    tool_429_count: int = 0
+    inline_media_count: int = 0
+    inline_media_bytes: int = 0
+    unbilled_planner_attempts: int = 0
+    compaction_trigger: str = ""
+
+
+_MANUAL_COMPACTION_KEY_PREFIX = tl.MANUAL_COMPACTION_KEY_PREFIX
+_MANUAL_COMPACT_RE = re.compile(r"^\s*(?:<USER_REQUEST>\s*)?/compact\b", re.IGNORECASE)
+
+
+def _is_manual_compact_request(text: str) -> bool:
+    """True when a user prompt is the /compact slash command (with or without a focus argument)."""
+    return bool(_MANUAL_COMPACT_RE.match(text or ""))
 
 
 def _scan_recent_nodes(
@@ -2119,6 +2505,8 @@ def _scan_recent_nodes(
     post_compaction_planner_nodes: list[dict[str, Any]] = []
     pre_compaction_node: dict[str, Any] | None = None
     image_attachment_count = 0
+    inline_media_count = 0
+    inline_media_bytes = 0
     raw_chars = {
         "system_rules": 0,
         "mcp_tools": 0,
@@ -2146,13 +2534,36 @@ def _scan_recent_nodes(
     invoke_subagent_in_window = 0
     saw_kill_all_in_window = False
     subagent_msg_count = 0
+    search_web_calls = 0
+    search_web_errors = 0
+    search_web_429_count = 0
+    search_web_429_streak = 0
+    search_web_429_streak_open = True
+    tool_429_count = 0
+    unbilled_planner_attempts = 0
+    # "manual" when the newest compaction directly follows a user /compact (no model step in between),
+    # "auto" when the model was mid-run; "" when no compaction or nothing older is in the window.
+    compaction_trigger = ""
 
     truncated_scan = False
     iter_stats: dict[str, int] = {}
-    for node in iter_jsonl_backward(path, stats=iter_stats):
+    # Once the bounded window is exhausted, the same reader keeps walking back to the last user prompt but
+    # only decodes lines that can be a planner step or a user turn (see _count_steps_back_to_user).
+    steps_filter = {"on": False, "bytes": 0}
+
+    def _steps_line_filter(raw: bytes) -> bool:
+        if not steps_filter["on"]:
+            return True
+        steps_filter["bytes"] += len(raw)
+        if steps_filter["bytes"] > _STEPS_BACK_MAX_BYTES:
+            raise _StepsScanBudgetExceeded
+        return b"PLANNER_RESPONSE" in raw or b"USER_" in raw
+
+    node_iter = iter_jsonl_backward(path, stats=iter_stats, line_filter=_steps_line_filter)
+    for node in node_iter:
         scanned += 1
         ntype = node.get("type")
-        ntext, nimages = _node_text_and_images(node)
+        ntext, nimages, nmedia_count, nmedia_bytes = _node_text_and_media(node)
         stripped_text = ntext.lstrip()
         low_text = ntext.lower()
         is_compaction_node = ntype == "CHECKPOINT" or (
@@ -2184,6 +2595,8 @@ def _scan_recent_nodes(
                 ui_models_rev.append(ui_m)
         if not compaction_seen:
             image_attachment_count += nimages
+            inline_media_count += nmedia_count
+            inline_media_bytes += nmedia_bytes
             if is_compaction_node:
                 raw_chars["compaction_summary"] += len(ntext)
             elif ntype == "PLANNER_RESPONSE":
@@ -2207,8 +2620,21 @@ def _scan_recent_nodes(
                 raw_chars["tool_results"] += len(ntext)
                 tool_result_count += 1
                 is_tool_err = _is_tool_failure_node(node, ntext)
+                is_429 = is_rate_limit_error(ntext)
                 if is_tool_err:
                     tool_result_error_count += 1
+                if is_429:
+                    tool_429_count += 1
+                tname = str(node.get("tool_name") or node.get("toolName") or node.get("name") or "").strip()
+                if tname == "search_web" or (not tname and "search_web" in low_text):
+                    if is_tool_err or is_429:
+                        search_web_errors += 1
+                    if is_429:
+                        search_web_429_count += 1
+                        if search_web_429_streak_open and not saw_user_turn:
+                            search_web_429_streak += 1
+                    else:
+                        search_web_429_streak_open = False
                 if len(ntext) >= 8000:
                     large_tool_dumps += 1
                     large_tool_chars += len(ntext)
@@ -2222,6 +2648,11 @@ def _scan_recent_nodes(
                     raw_chars[bk] += bval
                 for srv, stok in _extract_mcp_server_tokens(ntext).items():
                     mcp_server_tokens[srv] = max(mcp_server_tokens.get(srv, 0), stok)
+        if compaction_node is not None and not compaction_trigger and node is not compaction_node:
+            if ntype in ("USER_INPUT", "USER_EXPLICIT") and not is_system_notice and not is_subagent_msg:
+                compaction_trigger = "manual" if _is_manual_compact_request(ntext) else "auto"
+            elif ntype == "PLANNER_RESPONSE" or ntype in ("TOOL_RESPONSE", "TOOL_RESULT", "GENERIC", "CHECKPOINT"):
+                compaction_trigger = "auto"
         if is_compaction_node:
             compaction_count += 1
             compaction_seen = True
@@ -2237,6 +2668,9 @@ def _scan_recent_nodes(
         ):
             saw_user_turn = True
             react_streak_open = False
+        elif ntype == "PLANNER_RESPONSE" and _is_unbilled_planner_node(node):
+            # Blocked/errored attempt with no usage: not a billed turn and not a loop step.
+            unbilled_planner_attempts += 1
         elif ntype == "PLANNER_RESPONSE":
             planner_nodes.append(node)
             if not compaction_seen:
@@ -2244,7 +2678,9 @@ def _scan_recent_nodes(
                 for tc in node.get("toolCalls") or node.get("tool_calls") or []:
                     if isinstance(tc, dict):
                         tc_name = str(tc.get("name") or tc.get("toolName") or "")
-                        if tc_name == "swarm":
+                        if tc_name == "search_web":
+                            search_web_calls += 1
+                        elif tc_name == "swarm":
                             saw_swarm_tool = True
                         elif tc_name == "invoke_subagent":
                             saw_invoke_subagent = True
@@ -2253,19 +2689,19 @@ def _scan_recent_nodes(
                                 ws_mode = ""
                                 sub_type = ""
                                 if isinstance(tc_args, dict):
-                                    ws_mode = str(tc_args.get("Workspace") or tc_args.get("workspace") or "").strip().strip('"').lower()
-                                    sub_type = str(tc_args.get("TypeName") or tc_args.get("type_name") or "").strip().strip('"').lower()
+                                    ws_mode = _tool_arg_str(tc_args.get("Workspace") or tc_args.get("workspace")).lower()
+                                    sub_type = _tool_arg_str(tc_args.get("TypeName") or tc_args.get("type_name")).lower()
                                 # Isolated workspaces (share/branch) and read-only research subagents cannot collide on file writes.
                                 if ws_mode not in ("share", "branch") and sub_type != "research":
                                     invoke_subagent_in_window += 1
                         elif tc_name == "manage_subagents":
                             tc_args = tc.get("args") or tc.get("arguments") or {}
-                            if isinstance(tc_args, dict) and str(tc_args.get("Action") or "").lower() == "kill_all":
+                            if isinstance(tc_args, dict) and _tool_arg_str(tc_args.get("Action")).lower() == "kill_all":
                                 saw_kill_all_in_window = True
                         elif tc_name in ("read_file", "view_file"):
                             args = tc.get("args") or tc.get("arguments") or {}
                             if isinstance(args, dict):
-                                fpath = str(args.get("Path") or args.get("AbsolutePath") or args.get("file_path") or "").strip()
+                                fpath = _tool_arg_str(args.get("Path") or args.get("AbsolutePath") or args.get("file_path"))
                                 if fpath:
                                     # Key by (path, line/byte range) so compliant sliced reads
                                     # of a large file do not trigger false repeated-read rot alerts.
@@ -2282,6 +2718,12 @@ def _scan_recent_nodes(
             truncated_scan = True
             break
 
+    malformed_lines = iter_stats.get("malformed", 0)
+    if truncated_scan and not saw_user_turn:
+        # The tail window ended mid-run: finish the count so long autonomous runs are not under-reported
+        # (real session 8557b696 showed 34 steps at a true 76, and the number shrank as the run went on).
+        steps_filter["on"] = True
+        steps_since_user += _count_steps_back_to_user(node_iter) or 0
 
     return _TailScan(
         compaction_count=compaction_count,
@@ -2308,12 +2750,21 @@ def _scan_recent_nodes(
         tool_result_error_count=tool_result_error_count,
         truncated_scan=truncated_scan,
         ui_models_rev=ui_models_rev,
-        malformed_lines=iter_stats.get("malformed", 0),
+        malformed_lines=malformed_lines,
         compaction_node=compaction_node,
+        search_web_calls=search_web_calls,
+        search_web_errors=search_web_errors,
+        search_web_429_count=search_web_429_count,
+        search_web_429_streak=search_web_429_streak,
+        tool_429_count=tool_429_count,
+        inline_media_count=inline_media_count,
+        inline_media_bytes=inline_media_bytes,
+        unbilled_planner_attempts=unbilled_planner_attempts,
+        compaction_trigger=compaction_trigger,
     )
 
 
-@dataclass
+@_record
 class _CoreAlerts:
     """Result of _build_core_alerts."""
 
@@ -2346,9 +2797,15 @@ def _build_core_alerts(
     use_cooldowns: Any,
     warn_tokens: Any,
     zero_cache_streak: Any,
+    bloat_ceiling: int | None = None,
 ) -> _CoreAlerts:
-    """Threshold, cache, gap, loop, model-switch, and idle-wakeup alert rules (with cooldown side effects)."""
-    bloat_threshold = thresholds_for_ceiling(compaction_ceiling).bloat_tokens
+    """Threshold, cache, gap, loop, model-switch, and idle-wakeup alert rules (with cooldown side effects).
+
+    ``bloat_ceiling`` (default: ``compaction_ceiling``) keys the silent-bloat guard to a different window than
+    the effective ceiling (analyze_transcript passes the table/learned ceiling, or the reconciled window when
+    observed prompts proved the table too small).
+    """
+    bloat_threshold = thresholds_for_ceiling(bloat_ceiling or compaction_ceiling).bloat_tokens
     alerts: list[str] = []
     if total_context >= bloat_threshold:
         alerts.append(
@@ -2436,6 +2893,27 @@ def _build_core_alerts(
                     f"(>= {gap_threshold:.0f}s KV-cache eviction window). Expect cold-cache re-read on this turn."
                 )
 
+    cold_resume_gap_s: float | None = None
+    if (
+        not compaction_pending_turn
+        and include_live_idle_gap
+        and idle_since_last_turn_s is not None
+        and idle_since_last_turn_s >= COLD_RESUME_IDLE_S
+    ):
+        cold_resume_gap_s = idle_since_last_turn_s
+    elif (
+        not compaction_pending_turn
+        and not latest_ssd_hit
+        and gap_seconds is not None
+        and gap_seconds >= COLD_RESUME_IDLE_S
+    ):
+        cold_resume_gap_s = gap_seconds
+    if cold_resume_gap_s is not None and total_context >= COLD_RESUME_MIN_TOKENS:
+        alerts.append(
+            f"Cold resume on large thread: {cold_resume_gap_s:.0f}s idle gap at {total_context:,} context tokens. "
+            "Run /compact before heavy work to avoid a 300K-500K uncached prefill."
+        )
+
     if scan.idle_30m_wakeup_detected:
         alerts.append(
             "30m idle wakeup loop detected: background task wakeup may be evicting the KV prefix cache."
@@ -2457,33 +2935,72 @@ def _build_core_alerts(
     prefix_invalidation_alerted = False
     if not compaction_pending_turn and walk.prefix_invalidation_detected and walk.prefix_invalidation_detail:
         prev_c, cur_c = walk.prefix_invalidation_detail
-        if cur_c > 0 or zero_cache_streak >= 2:
+        subcause = (walk.cache_miss_attribution or {}).get("subcause") or "prefix_mutation"
+        if cur_c > 0 or zero_cache_streak >= 2 or subcause == "plan_execute_handoff":
             prefix_invalidation_alerted = True
-            cause_hint = (
-                " Likely cause: dynamic timestamp/UUID in <system_message> or MCP schema shift near Token 0."
-                if scan.dynamic_prefix_suspected
-                else (
-                    " Likely server-side cache reset (0 cached tokens after <15s gap with monotonic context)."
-                    if walk.server_cache_reset_suspected
-                    else ""
-                )
-            )
+            if subcause == "plan_execute_handoff":
+                cause_hint = " Likely Plan/Execute handoff cache discard (Antigravity 2.40.0)."
+            elif scan.dynamic_prefix_suspected:
+                cause_hint = " Likely cause: dynamic timestamp/UUID in <system_message> or MCP schema shift near Token 0."
+            elif walk.server_cache_reset_suspected:
+                cause_hint = " Likely server-side cache reset (0 cached tokens after <15s gap with monotonic context)."
+            else:
+                cause_hint = ""
             alerts.append(
                 f"Prefix invalidation: cached prefix dropped from {prev_c:,} to {cur_c:,} tokens "
-                f"without idle gap, model switch, or compaction (cause: prefix_mutation).{cause_hint}"
+                f"without idle gap, model switch, or compaction (cause: {subcause}).{cause_hint}"
             )
+
+    discard_count = int(getattr(walk, "cache_discard_count", 0) or 0)
+    rebilled_tok = int(getattr(walk, "rebilled_uncached_tokens", 0) or 0)
+    if not compaction_pending_turn and (discard_count >= 2 or rebilled_tok >= 250_000):
+        alerts.append(
+            f"Cache-discard storm: {discard_count} mid-session cache wipes (~{rebilled_tok:,} uncached tokens re-billed). "
+            "Run /compact or start a clean handoff to stop re-billing."
+        )
+
+    if (
+        not bool(getattr(scan, "compaction_seen", False))
+        and not compaction_pending_turn
+        and total_context >= int(compaction_ceiling * 0.95)
+        and discard_count >= 1
+    ):
+        alerts.append(
+            f"Late compaction risk: {total_context:,}/{compaction_ceiling:,} tokens without compaction after "
+            f"{discard_count} cache discard(s). Run /compact or prepare_clean_handoff now."
+        )
 
     active_forward_progress = bool(getattr(walk, "active_forward_progress", False))
     runaway_loop_limit = DEFAULT_LOOP_STEPS * 2 if (active_forward_progress and repeated_streak < 3) else DEFAULT_LOOP_STEPS
-    if not compaction_pending_turn and scan.steps_since_user >= runaway_loop_limit:
-        alerts.append(
-            f"Runaway-loop warning: {scan.steps_since_user} model steps since last user prompt. "
-            "Pause and verify progress (or use /rewind, /fork, or /compact <next-step>)."
-        )
+    runaway_level = _runaway_loop_level(scan.steps_since_user, runaway_loop_limit)
+    if not compaction_pending_turn:
+        show_runaway = runaway_level >= 0
+        if use_cooldowns and resolved_conv_id:
+            # The alert is critical (the hook never dedups it), so the hook path escalates instead of repeating:
+            # it fires when a run first reaches the limit and again at 2x, 4x, ... the base limit.
+            show_runaway = tl.check_and_mark_loop_level(
+                resolved_conv_id, scan.steps_since_user, runaway_level, db_path=db_path
+            )
+        if show_runaway:
+            multiple = 1 << runaway_level
+            escalation = f" ({multiple}x the {DEFAULT_LOOP_STEPS}-step loop limit)" if multiple > 1 else ""
+            alerts.append(
+                f"Runaway-loop warning: {scan.steps_since_user} model steps since last user prompt{escalation}. "
+                "Pause and verify progress (or use /rewind, /fork, or /compact <next-step>)."
+            )
 
     if not compaction_pending_turn and repeated_streak >= 4:
         alerts.append(
             f"Identical tool-call loop detected ({repeated_streak}x repeated). Stop retrying the same call."
+        )
+
+    sw_429_streak = int(getattr(scan, "search_web_429_streak", 0) or 0)
+    sw_429_count = int(getattr(scan, "search_web_429_count", 0) or 0)
+    if not compaction_pending_turn and (sw_429_streak >= 2 or sw_429_count >= 3):
+        hit_n = max(sw_429_streak, sw_429_count)
+        alerts.append(
+            f"Search grounding rate limited (HTTP 429 x{hit_n} on search_web). "
+            "Separate from model token quota — stop retrying search_web and use local tools or wait for cooldown."
         )
 
     t_level = _extract_thinking_level(model_name)
@@ -2493,9 +3010,31 @@ def _build_core_alerts(
         )
 
     if not compaction_pending_turn and walk.recent_turns and walk.recent_turns[-1].get("model_switched") and walk.latest_model_switch:
+        if walk.latest_model_switch.get("plan_execute_split_wipe"):
+            rebilled = _safe_int(
+                walk.latest_model_switch.get("rebilled_tokens"),
+                max(0, total_context - cached),
+            )
+            pm_tool = walk.latest_model_switch.get("plan_mode_tool") or "plan-mode transition"
+            alerts.append(
+                f"Plan/Execute split-model KV-cache wipe ({walk.latest_model_switch['from']} -> "
+                f"{walk.latest_model_switch['to']} after {pm_tool}): {rebilled:,} uncached tokens re-billed "
+                "(cache_read_tokens=0). Use the same model for Planner and Executor to preserve the KV prefix cache."
+            )
+        else:
+            alerts.append(
+                f"Model/effort switch detected ({walk.latest_model_switch['from']} -> {walk.latest_model_switch['to']}) "
+                f"at {total_context:,} tokens (cache_read_tokens={cached:,}). Mid-session switches reset the KV prefix cache."
+            )
+
+    inline_media_bytes = int(getattr(scan, "inline_media_bytes", 0) or 0)
+    inline_media_count = int(getattr(scan, "inline_media_count", 0) or 0)
+    if not compaction_pending_turn and inline_media_bytes >= INLINE_MEDIA_BLOAT_BYTES:
+        media_mib = inline_media_bytes / (1024 * 1024)
         alerts.append(
-            f"Model/effort switch detected ({walk.latest_model_switch['from']} -> {walk.latest_model_switch['to']}) "
-            f"at {total_context:,} tokens (cache_read_tokens={cached:,}). Mid-session switches reset the KV prefix cache."
+            f"Inline media bloat: {inline_media_count} inline media block(s) (~{media_mib:.1f} MiB) in active window. "
+            "Antigravity re-uploads inline media on every turn (47-59s stalls / high upload bandwidth). "
+            "Run /compact or externalize media to files."
         )
 
 
@@ -2602,8 +3141,16 @@ def _compaction_metrics(
 def _compaction_event_key(
     compaction_node: dict[str, Any] | None,
     pre_compaction_node: dict[str, Any] | None,
+    *,
+    manual: bool = False,
 ) -> str:
-    """Stable id for the latest compaction (survives the tail window sliding), "" when none is visible."""
+    """Stable id for the latest compaction (survives the tail window sliding), "" when none is visible.
+
+    A user-initiated /compact is prefixed ``manual|`` so the learner never takes it for the model's
+    auto-compaction point (it can happen at any size).
+    """
+    if manual:
+        return _MANUAL_COMPACTION_KEY_PREFIX + _compaction_event_key(compaction_node, pre_compaction_node)
     for node in (compaction_node, pre_compaction_node):
         if not node:
             continue
@@ -2734,6 +3281,8 @@ def _attach_quota(result: dict[str, Any], alerts: list[str], degraded: list[str]
     qa_snapshot = read_qa_quota_snapshot()
     if qa_snapshot is not None:
         result["quota_pools"] = qa_snapshot["quota_pools"]
+        if qa_snapshot.get("weekly_remaining_pools"):
+            result["weekly_remaining_pools"] = qa_snapshot["weekly_remaining_pools"]
         active_model = str(result.get("model") or "")
         active_pool = _qc.classify_quota_pool(active_model) if _qc is not None else "Other"
         low_pools = []
@@ -2765,6 +3314,15 @@ def _attach_quota(result: dict[str, Any], alerts: list[str], degraded: list[str]
                 "use Hydrogen/Neon for routine steps."
             )
     if _qc is not None:
+        try:
+            weekly_pools = _qc.compute_weekly_quota_summary(
+                _qc.load_quota_snapshots(limit=4000),
+                days=7,
+            )
+            if weekly_pools:
+                result["weekly_quota_pools"] = weekly_pools
+        except Exception:
+            pass
         try:
             cal_rows = _qc.compute_quota_calibration(
                 _qc.load_quota_snapshots(limit=500),
@@ -2955,6 +3513,17 @@ def analyze_transcript(
     gap_threshold = tl.learned_gap_threshold(model_name, db_path=db_path)
     default_ceiling, native_context_limit = _compaction_ceiling_for_model(model_name)
     compaction_ceiling = tl.learned_compaction_ceiling(model_name, default_ceiling, db_path=db_path)
+    observed_peak_context = max(
+        (
+            _safe_int(pn.get("input_tokens")) + _safe_int(pn.get("cache_read_tokens"))
+            for pn in planner_nodes
+            if str(pn.get("model") or model_name) == model_name
+        ),
+        default=0,
+    )
+    compaction_ceiling, native_context_limit, context_window_inferred = _reconcile_context_window(
+        compaction_ceiling, native_context_limit, observed_peak_context
+    )
     compaction_guides = tl.get_compaction_guides(model_name, compaction_ceiling, db_path=db_path)
 
     idle_since_last_turn_s: float | None = None
@@ -3041,6 +3610,9 @@ def analyze_transcript(
     _r = _build_core_alerts(
         _scan,
         _tw,
+        # An observation-widened window means the table entry is stale, not that compaction failed, so the
+        # silent-bloat guard uses the reconciled window (real claude-sonnet-5-5 sessions run at 744K).
+        bloat_ceiling=compaction_ceiling,
         cached=cached,
         compaction_ceiling=compaction_ceiling,
         compaction_pending_turn=compaction_pending_turn,
@@ -3262,6 +3834,7 @@ def analyze_transcript(
         "thinking_level": _extract_thinking_level(model_name),
         "compaction_ceiling": compaction_ceiling,
         "native_context_limit": native_context_limit,
+        "context_window_inferred": context_window_inferred,
         "total_context_tokens": total_context,
         "input_tokens": inp,
         "cache_read_tokens": cached,
@@ -3291,11 +3864,18 @@ def analyze_transcript(
         "latest_turn_cost_usd": round(latest_turn_cost, 6),
         "latest_turn_penalty_usd": round(latest_turn_penalty, 6),
         "latest_turn_delta_tokens": latest_turn_delta_tokens,
+        "blocked_planner_attempts": _scan.unbilled_planner_attempts,
         "small_delta_rebill": small_delta_rebill,
         "small_delta_advisory": small_delta_advisory,
         "session_cost_usd": round(session_cost, 6),
         "combined_session_cost_usd": combined_session_cost,
         "session_cache_savings_usd": round(session_savings, 6),
+        "session_cache_write_surcharge_usd": round(_tw.session_write_surcharge, 6),
+        "session_net_cache_savings_usd": round(session_savings - _tw.session_write_surcharge, 6),
+        "projected_2027_write_surcharge_usd": round(_tw.session_projected_2027_write_surcharge, 6),
+        "cache_discard_count": _tw.cache_discard_count,
+        "rebilled_uncached_tokens": _tw.rebilled_uncached_tokens,
+        "latest_cache_discard": _tw.latest_cache_discard,
         "quota_reach_multiplier": quota_reach_multiplier,
         "session_cold_cache_penalty_usd": round(session_cold_penalty, 6),
         "burn_tokens_per_min": burn_tokens_per_min,
@@ -3333,6 +3913,17 @@ def analyze_transcript(
         "zero_cache_streak": zero_cache_streak,
         "steps_since_user_turn": steps_since_user,
         "repeated_tool_streak": repeated_streak,
+        "search_grounding": {
+            "calls": _scan.search_web_calls,
+            "errors": _scan.search_web_errors,
+            "rate_limited_429": _scan.search_web_429_count,
+            "consecutive_429": _scan.search_web_429_streak,
+            "status": (
+                "rate_limited"
+                if (_scan.search_web_429_streak >= 2 or _scan.search_web_429_count >= 3)
+                else "ok"
+            ),
+        },
         "model_switches": model_switches,
         "latest_model_switch": latest_model_switch,
         "selected_model_ui": selected_model_ui,
@@ -3353,7 +3944,9 @@ def analyze_transcript(
         "compaction_detected": compaction_seen,
         "compaction_pending_turn": compaction_pending_turn,
         "compaction_count": compaction_count,
-        "compaction_event_key": _compaction_event_key(_scan.compaction_node, pre_compaction_node),
+        "compaction_event_key": _compaction_event_key(
+            _scan.compaction_node, pre_compaction_node, manual=_scan.compaction_trigger == "manual"
+        ),
         "pre_compaction_tokens": pre_compaction_tokens,
         "post_compaction_tokens": post_compaction_tokens,
         "compaction_delta_tokens": compaction_delta_tokens,
@@ -3375,6 +3968,15 @@ def analyze_transcript(
     }
     if forked_from:
         result["forked_from"] = forked_from
+    inline_media_count = int(getattr(_scan, "inline_media_count", 0) or 0)
+    inline_media_bytes = int(getattr(_scan, "inline_media_bytes", 0) or 0)
+    if inline_media_count > 0 or inline_media_bytes > 0:
+        result["inline_media_count"] = inline_media_count
+        result["inline_media_bytes"] = inline_media_bytes
+    model_deprecation = pc.get_model_deprecation_info(model_name)
+    if model_deprecation:
+        result["model_deprecation"] = model_deprecation
+        alerts.append(model_deprecation["message"])
     claude_subagents = [
         str(s.get("name") or s.get("role") or s.get("conversation_id", "")[:8])
         for s in (subagent_rollup.get("subagents") or [])
@@ -3467,8 +4069,8 @@ def extract_handoff_context(
                 if (tc.get("name") or tc.get("toolName")) in _EDIT_TOOL_NAMES:
                     args = tc.get("arguments") or tc.get("args") or {}
                     if isinstance(args, dict):
-                        fp = args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path")
-                        if isinstance(fp, str) and fp:
+                        fp = _tool_arg_str(args.get("Path") or args.get("path") or args.get("TargetFile") or args.get("file_path"))
+                        if fp:
                             redacted_fp = redact_secrets(fp)
                             if redacted_fp not in seen_files:
                                 seen_files.add(redacted_fp)
@@ -3596,7 +4198,8 @@ _LEDGER_TTL_S = sl._LEDGER_TTL_S
 
 
 def _ledger_path() -> Path:
-    return sl._ledger_path(candidate_antigravity_homes)
+    """Killed-subagent ledger location; resolving it never creates directories (writers mkdir themselves)."""
+    return sl._ledger_path(candidate_antigravity_homes, create=False)
 
 
 def _load_ledger(target: Path) -> dict[str, float]:
@@ -3606,15 +4209,18 @@ def _load_ledger(target: Path) -> dict[str, float]:
 
 def record_killed_subagents(ids: list[str], ledger_file: Path | None = None) -> None:
     """Persist killed subagent IDs (with timestamp, 7-day TTL) under an exclusive file lock."""
+    target = ledger_file or _ledger_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
     sl.record_killed_subagents(
         ids,
         candidate_antigravity_homes,
         _atomic_write_json,
-        ledger_file=ledger_file or _ledger_path(),
+        ledger_file=target,
     )
 
 
 def is_killed_subagent(conversation_id: str | None, ledger_file: Path | None = None) -> bool:
+    # Read path: _ledger_path() resolves with create=False, so a lookup never makes directories.
     return sl.is_killed_subagent(
         conversation_id,
         candidate_antigravity_homes,
@@ -3940,7 +4546,8 @@ def is_subagent_session(
             head = fh.read(16384).decode("utf-8", errors="replace")
         saw_any = False
         saw_system_only = True
-        for raw_line in head.splitlines():
+        # JSONL records end at "\n"; splitlines() would also cut lines at raw U+0085/U+2028.
+        for raw_line in head.split("\n"):
             raw_line = raw_line.strip()
             if not raw_line:
                 continue
@@ -3971,6 +4578,28 @@ def is_subagent_session(
     return False
 
 
+def _conv_id_from_transcript_path(path: Path) -> str:
+    """<conv_id> from .../brain/<conv_id>/.system_generated/logs/transcript.jsonl ("" otherwise)."""
+    try:
+        if path.parent.name == "logs" and path.parents[1].name == ".system_generated":
+            name = path.parents[2].name
+            return name if _VALID_CONV_ID_RE.match(name) else ""
+    except IndexError:
+        pass
+    return ""
+
+
+def _is_parent_of(child_transcript: Path, candidate_id: str, child_id: str) -> bool:
+    """True when ``candidate_id`` spawned ``child_id`` (brain/<candidate>/.system_generated/subagents/<child>.json)."""
+    if not child_id or not candidate_id or not _VALID_CONV_ID_RE.match(candidate_id):
+        return False
+    try:
+        brain_root = child_transcript.parents[3]
+        return (brain_root / candidate_id / ".system_generated" / "subagents" / f"{child_id}.json").is_file()
+    except (IndexError, OSError):
+        return False
+
+
 def extract_subagent_ids_from_transcript(
     transcript_path: str | Path | None = None,
     conversation_id: str | None = None,
@@ -3987,7 +4616,8 @@ def extract_subagent_ids_from_transcript(
         return []
 
     found: list[str] = []
-    seen: set[str] = set()
+    self_id = conversation_id or _conv_id_from_transcript_path(path)
+    seen: set[str] = {self_id} if self_id else set()
     if swarm_members is None:
         _, swarm_members = extract_swarm_members_from_transcript(
             transcript_path=path,
@@ -4009,12 +4639,16 @@ def extract_subagent_ids_from_transcript(
                 for match in _SUBAGENT_SENDER_RE.findall(raw_txt):
                     if match != conversation_id and match not in seen:
                         seen.add(match)
-                        found.append(match)
+                        # A subagent receives "[Message] sender=<parent>" from the agent that spawned
+                        # it; that sender is our parent, not a child.
+                        if not _is_parent_of(path, match, self_id):
+                            found.append(match)
         elif ntype != "USER_EXPLICIT":
             raw_str = json.dumps(node, ensure_ascii=True)
             if (
                 "invoke_subagent" in raw_str
                 or "manage_subagents" in raw_str
+                or "run_workflow" in raw_str
                 or "Created the following subagent" in raw_str
             ):
                 for match in _SUBAGENT_ID_RE.findall(raw_str):
@@ -4063,8 +4697,8 @@ def extract_subagent_roles_from_transcript(
                     if isinstance(args, dict):
                         pending.append(
                             {
-                                "role": str(args.get("Role") or args.get("role") or "").strip(),
-                                "type_name": str(args.get("TypeName") or args.get("type_name") or "").strip(),
+                                "role": _tool_arg_str(args.get("Role") or args.get("role")),
+                                "type_name": _tool_arg_str(args.get("TypeName") or args.get("type_name")),
                             }
                         )
         elif ntype in ("GENERIC", "TOOL_RESULT", "TOOL_RESPONSE"):
@@ -4156,7 +4790,7 @@ def summarize_subagents_rollup(
                     break
                 c_nodes_rev.append(node)
                 ntype = str(node.get("type") or "")
-                if ntype == "PLANNER_RESPONSE":
+                if ntype == "PLANNER_RESPONSE" and not _is_unbilled_planner_node(node):
                     c_turns += 1
                     p_model = str(node.get("model") or "")
                     p_inp = _safe_int(node.get("input_tokens"))
@@ -4270,6 +4904,49 @@ def inspect_storage_bloat() -> dict[str, Any]:
     return sb.inspect_storage_bloat(candidate_antigravity_homes)
 
 
+def _normalize_qa_pool_list(raw_pools: Any) -> list[dict[str, Any]]:
+    pools: list[dict[str, Any]] = []
+    if not isinstance(raw_pools, list):
+        return pools
+    for item in raw_pools:
+        if not isinstance(item, dict):
+            continue
+        name = str(
+            item.get("poolName")
+            or item.get("name")
+            or item.get("pool")
+            or item.get("label")
+            or item.get("model")
+            or item.get("id")
+            or ""
+        ).strip()
+        rem = item.get("remainingPct")
+        if rem is None:
+            rem = item.get("remaining_pct")
+        if rem is None:
+            rem = item.get("pct")
+        if rem is None:
+            rem = item.get("remaining")
+        if rem is None:
+            frac = item.get("remainingFraction")
+            if frac is None:
+                frac = item.get("remaining_fraction")
+            if frac is not None:
+                try:
+                    rem = float(frac) * 100.0
+                except (TypeError, ValueError):
+                    rem = 0.0
+        if rem is None:
+            rem = 0.0
+        try:
+            rem_pct = float(rem)
+        except (TypeError, ValueError):
+            rem_pct = 0.0
+        reset_iso = str(item.get("resetTimeIso") or item.get("reset_time_iso") or item.get("resetTime") or "")
+        pools.append({"name": name, "remainingPct": rem_pct, "resetTimeIso": reset_iso})
+    return pools
+
+
 def read_qa_quota_snapshot() -> dict[str, Any] | None:
     """Read the latest QA quota snapshot from qa_quota_snapshots.jsonl if present."""
     snap_path: Path | None = None
@@ -4288,45 +4965,13 @@ def read_qa_quota_snapshot() -> dict[str, Any] | None:
         return None
 
     raw_pools = latest.get("quota_pools") or latest.get("quotaPools") or latest.get("pools") or []
-    pools: list[dict[str, Any]] = []
-    if isinstance(raw_pools, list):
-        for item in raw_pools:
-            if not isinstance(item, dict):
-                continue
-            name = str(
-                item.get("poolName")
-                or item.get("name")
-                or item.get("pool")
-                or item.get("label")
-                or item.get("model")
-                or item.get("id")
-                or ""
-            ).strip()
-            rem = item.get("remainingPct")
-            if rem is None:
-                rem = item.get("remaining_pct")
-            if rem is None:
-                rem = item.get("pct")
-            if rem is None:
-                rem = item.get("remaining")
-            if rem is None:
-                frac = item.get("remainingFraction")
-                if frac is None:
-                    frac = item.get("remaining_fraction")
-                if frac is not None:
-                    try:
-                        rem = float(frac) * 100.0
-                    except (TypeError, ValueError):
-                        rem = 0.0
-            if rem is None:
-                rem = 0.0
-            try:
-                rem_pct = float(rem)
-            except (TypeError, ValueError):
-                rem_pct = 0.0
-            reset_iso = str(item.get("resetTimeIso") or item.get("reset_time_iso") or item.get("resetTime") or "")
-            pools.append({"name": name, "remainingPct": rem_pct, "resetTimeIso": reset_iso})
-    return {"quota_pools": pools, "raw": latest}
+    raw_weekly = latest.get("weekly_remaining_pools") or latest.get("weeklyPools") or latest.get("weekly_pools") or []
+    pools = _normalize_qa_pool_list(raw_pools)
+    weekly_pools = _normalize_qa_pool_list(raw_weekly)
+    out: dict[str, Any] = {"quota_pools": pools, "raw": latest}
+    if weekly_pools:
+        out["weekly_remaining_pools"] = weekly_pools
+    return out
 
 
 def compute_top_context_eaters(
